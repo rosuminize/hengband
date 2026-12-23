@@ -121,10 +121,10 @@ std::vector<Pos2D> target_set_prepare(PlayerType *player_ptr, target_type mode)
         min_wid = std::max((player_ptr->x - max_range), 0);
         max_wid = std::min((player_ptr->x + max_range), floor.width - 1);
     } else {
-        min_hgt = panel_row_min;
-        max_hgt = panel_row_max;
-        min_wid = panel_col_min;
-        max_wid = panel_col_max;
+        min_hgt = std::max(panel_row_min, 0);
+        max_hgt = std::min(panel_row_max, floor.height - 1);
+        min_wid = std::max(panel_col_min, 0);
+        max_wid = std::min(panel_col_max, floor.width - 1);
     }
 
     std::vector<Pos2D> pos_list;

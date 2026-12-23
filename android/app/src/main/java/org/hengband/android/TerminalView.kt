@@ -90,7 +90,7 @@ class TerminalView @JvmOverloads constructor(
     }
 
     fun adjustZoom(delta: Float) {
-        zoomScale = (zoomScale + delta).coerceIn(0.75f, 2.2f)
+        zoomScale = (zoomScale + delta).coerceIn(0.75f, 2.8f)
         recomputeLayoutAndRequestResize()
         invalidate()
     }
@@ -140,7 +140,7 @@ class TerminalView @JvmOverloads constructor(
             80
         }
         val desiredRows = if (zoomScale <= 1.01f) {
-            floor(h / targetCellH).toInt().coerceIn(24, 56)
+            floor(h / targetCellH).toInt().coerceIn(24, 34)
         } else {
             24
         }
@@ -187,10 +187,48 @@ class TerminalView @JvmOverloads constructor(
         val fontHeight = fm.descent - fm.ascent
         textBaselineOffset = (cellHeight - fontHeight) * 0.5f - fm.ascent
 
-        val totalGridW = cellWidth * cols
-        val totalGridH = cellHeight * rows
-        drawOffsetX = max(0f, (w - totalGridW) * 0.5f)
-        drawOffsetY = max(0f, (h - totalGridH) * 0.5f)
+        computeDrawOffsets()
+    }
+
+    private fun computeDrawOffsets() {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f || termCols <= 0 || termRows <= 0) {
+            return
+        }
+
+        val totalGridW = cellWidth * termCols
+        val totalGridH = cellHeight * termRows
+
+        // 横方向のオフセット: 収まれば中央寄せ、拡大時はカーソル(@)へ自動追従
+        drawOffsetX = if (totalGridW <= w) {
+            (w - totalGridW) * 0.5f
+        } else if (cursorVisible && cursorX in 0 until termCols) {
+            if (cursorY == 0) {
+                // メッセージ行入力/確認時は先頭から読めるようにしつつカーソルが画面内に入るよう調整
+                val cursorRight = (cursorX + 2) * cellWidth
+                if (cursorRight <= w) 0f else (w - cursorRight).coerceIn(w - totalGridW, 0f)
+            } else {
+                val targetX = w * 0.5f - (cursorX + 0.5f) * cellWidth
+                targetX.coerceIn(w - totalGridW, 0f)
+            }
+        } else {
+            0f
+        }
+
+        // 縦方向のオフセット: 収まれば中央寄せ、拡大時はカーソル(@)へ自動追従
+        drawOffsetY = if (totalGridH <= h) {
+            (h - totalGridH) * 0.5f
+        } else if (cursorVisible && cursorY in 0 until termRows) {
+            if (cursorY == 0) {
+                0f
+            } else {
+                val targetY = h * 0.5f - (cursorY + 0.5f) * cellHeight
+                targetY.coerceIn(h - totalGridH, 0f)
+            }
+        } else {
+            0f
+        }
     }
 
     private fun pullSnapshot(): Boolean {
@@ -240,6 +278,10 @@ class TerminalView @JvmOverloads constructor(
             return
         }
 
+        computeDrawOffsets()
+
+        val viewW = width.toFloat()
+        val viewH = height.toFloat()
         val cols = termCols
         val rows = termRows
         val cw = cellWidth
@@ -250,8 +292,12 @@ class TerminalView @JvmOverloads constructor(
         val baseTextSize = textPaint.textSize
 
         for (y in 0 until rows) {
+            val topY = oy + y * ch
+            if (topY + ch < 0f || topY > viewH) {
+                continue
+            }
             val rowOffset = y * cols
-            val py = oy + y * ch + baseline
+            val py = topY + baseline
             for (x in 0 until cols) {
                 val raw = cellBuffer[rowOffset + x]
                 if (raw == NativeBridge.CELL_WIDE_TRAIL) {
@@ -265,6 +311,11 @@ class TerminalView @JvmOverloads constructor(
                 }
 
                 val px = ox + x * cw
+                val drawW = if (isWide) cw * 2.0f else cw
+                if (px + drawW < 0f || px > viewW) {
+                    continue
+                }
+
                 textPaint.color = colorBuffer[rowOffset + x]
 
                 val count = Character.toChars(cp, charBuf, 0)

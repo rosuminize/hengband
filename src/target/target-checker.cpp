@@ -47,18 +47,20 @@ void verify_panel(PlayerType *player_ptr)
     int pcol_min;
     if (center_player && (center_running || !player_ptr->running)) {
         prow_min = y - hgt / 2;
+        pcol_min = x - wid / 2;
+#ifndef __ANDROID__
         if (prow_min < 0) {
             prow_min = 0;
         } else if (prow_min > max_prow_min) {
             prow_min = max_prow_min;
         }
 
-        pcol_min = x - wid / 2;
         if (pcol_min < 0) {
             pcol_min = 0;
         } else if (pcol_min > max_pcol_min) {
             pcol_min = max_pcol_min;
         }
+#endif
     } else {
         prow_min = panel_row_min;
         pcol_min = panel_col_min;

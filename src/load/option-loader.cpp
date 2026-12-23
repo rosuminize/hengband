@@ -9,6 +9,13 @@
 #include "system/angband.h"
 #include "util/bit-flags-calculator.h"
 #include "world/world.h"
+#ifdef __ANDROID__
+#include "game-option/option-types-table.h"
+#include "io/files-util.h"
+#include <filesystem>
+#include <fstream>
+#include <string_view>
+#endif
 
 /*!
  * @brief ゲームオプションを読み込む / Read options (ignore most pre-2.8.0 options)
@@ -91,6 +98,29 @@ void rd_options()
     if (h_older_than(0, 4, 5)) {
         load_zangband_options();
     }
+
+#ifdef __ANDROID__
+    {
+        const auto save_name = savefile.empty() ? std::string("PLAYER") : savefile.filename().string();
+        const auto marker_dir = ANGBAND_DIR / "save_backup" / save_name;
+        const auto marker_path = marker_dir / ".migrated_android_opts_v5";
+        std::error_code ec;
+        if (!std::filesystem::exists(marker_path, ec)) {
+            for (const auto &option : option_info) {
+                const std::string_view name(option.text);
+                if (name == "always_pickup" || name == "center_player" || name == "center_running") {
+                    g_option_flags[option.flag_position] |= (1UL << option.offset);
+                }
+            }
+            autosave_l = true;
+            std::filesystem::create_directories(marker_dir, ec);
+            std::ofstream ofs(marker_path, std::ios::trunc);
+            if (ofs) {
+                ofs << "1\n";
+            }
+        }
+    }
+#endif
 
     extract_option_vars();
 
