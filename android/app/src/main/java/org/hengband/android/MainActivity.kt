@@ -8,9 +8,12 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -30,14 +33,23 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private lateinit var statusOverlay: TextView
     private lateinit var quickBarScroll: HorizontalScrollView
     private lateinit var padContainer: LinearLayout
+    private lateinit var numpadContainer: LinearLayout
     private lateinit var runToggleButton: Button
     private lateinit var termCycleButton: Button
     private lateinit var padToggleButton: Button
+    private lateinit var numpadToggleButton: Button
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val repeatHandler = Handler(Looper.getMainLooper())
+    private var activeRepeatRunnable: Runnable? = null
+    private var activeRepeatButton: Button? = null
+    private var activeRepeatNormalBgHex: String = "#1D2633"
+
     private var extractedLibDir: File? = null
     private var runModeActive = false
+    private var numpadMode = false
     private var padMode = 2 // 2 = full (quick bar + D-pad), 1 = compact (quick bar only), 0 = hidden
+    private var repeatSpeedMode = 1 // 0 = slow, 1 = normal, 2 = fast
     private var currentPlayerName = "PLAYER"
 
     private val prefs by lazy { getSharedPreferences("hengband_prefs", Context.MODE_PRIVATE) }
@@ -48,6 +60,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
         currentPlayerName = prefs.getString("player_name", "PLAYER") ?: "PLAYER"
         padMode = prefs.getInt("pad_mode", 2)
+        repeatSpeedMode = prefs.getInt("repeat_speed", 1).coerceIn(0, 2)
         val startNewGame = prefs.getBoolean("pending_new_game", false)
         if (startNewGame) {
             prefs.edit().putBoolean("pending_new_game", false).apply()
@@ -119,7 +132,15 @@ class MainActivity : Activity(), NativeBridge.Callback {
         padContainer = buildControlPad()
         root.addView(
             padContainer,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(148))
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(152))
+        )
+
+        // 下部 専用テンキー (数字入力モード)
+        numpadContainer = buildNumpad()
+        numpadContainer.visibility = View.GONE
+        root.addView(
+            numpadContainer,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(156))
         )
 
         return root
@@ -136,9 +157,9 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val title = TextView(this).apply {
             text = "変愚蛮怒"
             setTextColor(Color.parseColor("#F0C674"))
-            textSize = 14f
+            textSize = 13.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(4), 0, dp(8), 0)
+            setPadding(dp(2), 0, dp(6), 0)
         }
         bar.addView(title)
 
@@ -155,7 +176,13 @@ class MainActivity : Activity(), NativeBridge.Callback {
         bar.addView(makeToolbarButton("A-") { terminalView.adjustZoom(-0.12f) })
         bar.addView(makeToolbarButton("A+") { terminalView.adjustZoom(0.12f) })
 
+        numpadToggleButton = makeToolbarButton("123") {
+            toggleNumpadMode()
+        }
+        bar.addView(numpadToggleButton)
+
         padToggleButton = makeToolbarButton("Pad") {
+            numpadMode = false
             padMode = (padMode + 2) % 3 // 2 -> 1 -> 0 -> 2
             prefs.edit().putInt("pad_mode", padMode).apply()
             applyPadVisibility()
@@ -186,6 +213,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
             "Space" to { NativeBridge.nativePushKey(NativeBridge.KEY_SPACE) },
             "y" to { NativeBridge.nativePushKey('y'.code) },
             "n" to { NativeBridge.nativePushKey('n'.code) },
+            "0" to { NativeBridge.nativePushKey('0'.code) },
+            "⌫" to { NativeBridge.nativePushKey(NativeBridge.KEY_BACKSPACE) },
             "Tab" to { NativeBridge.nativePushKey(NativeBridge.KEY_TAB) },
             "i 持物" to { NativeBridge.nativePushKey('i'.code) },
             "e 装備" to { NativeBridge.nativePushKey('e'.code) },
@@ -203,6 +232,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             "> 下り" to { NativeBridge.nativePushKey('>'.code) },
             "C 状態" to { NativeBridge.nativePushKey('C'.code) },
             "M 地図" to { NativeBridge.nativePushKey('M'.code) },
+            "@ マクロ" to { NativeBridge.nativePushKey('@'.code) },
             "= 設定" to { NativeBridge.nativePushKey('='.code) },
             "^P 履歴" to { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_P) },
             "^R 再描" to { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R) },
@@ -224,7 +254,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             ).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
-            btn.minWidth = dp(44)
+            btn.minWidth = dp(42)
             btn.setPadding(dp(8), 0, dp(8), 0)
             row.addView(btn, lp)
         }
@@ -240,26 +270,31 @@ class MainActivity : Activity(), NativeBridge.Callback {
             setPadding(dp(6), dp(4), dp(6), dp(6))
         }
 
-        // 左側: 3x3 8方向パッド
+        // 左側: 3x3 8方向パッド（長押し連続移動＋テンキー数字併記）
         val dpadGrid = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         val dpadRows = listOf(
-            listOf("↖" to '7', "↑" to '8', "↗" to '9'),
-            listOf("←" to '4', "・" to '5', "→" to '6'),
-            listOf("↙" to '1', "↓" to '2', "↘" to '3')
+            listOf("↖7" to '7', "↑8" to '8', "↗9" to '9'),
+            listOf("←4" to '4', "・5" to '5', "→6" to '6'),
+            listOf("↙1" to '1', "↓2" to '2', "↘3" to '3')
         )
         for (rowSpec in dpadRows) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for ((symbol, dirChar) in rowSpec) {
+                val bgHex = if (dirChar == '5') "#252D38" else "#1D2633"
                 val btn = makeKeyButton(
                     label = symbol,
-                    bgHex = if (dirChar == '5') "#252D38" else "#1D2633",
+                    bgHex = bgHex,
                     textHex = "#F0F6FC",
-                    textSp = 17f
-                ) {
-                    sendDirection(dirChar)
-                }
+                    textSp = 15f
+                ) {}
+                attachHoldRepeat(
+                    button = btn,
+                    normalBgHex = bgHex,
+                    onStep = { sendDirection(dirChar) },
+                    shouldRepeatAfterFirst = { wasRunning -> !wasRunning }
+                )
                 val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                     setMargins(dp(2), dp(2), dp(2), dp(2))
                 }
@@ -272,13 +307,13 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
         container.addView(
             dpadGrid,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f)
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.18f)
         )
 
         // 中央スペーサー
         container.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
 
-        // 右側: アクションボタン 2x3 グリッド
+        // 右側: アクションボタン 3 行
         val actionCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -286,7 +321,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         // Row 1: ↵ 決定/メニュー, ESC
         val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r1.addView(
-            makeKeyButton("↵ 決定/Menu", "#2E4C3E", "#C8FFD8", 13f) {
+            makeKeyButton("↵ 決定/Menu", "#2E4C3E", "#C8FFD8", 12.5f) {
                 NativeBridge.nativePushKey(NativeBridge.KEY_ENTER)
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.2f).apply {
@@ -294,7 +329,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             }
         )
         r1.addView(
-            makeKeyButton("ESC 取消", "#4A2A2E", "#FFD0D6", 13f) {
+            makeKeyButton("ESC 取消", "#4A2A2E", "#FFD0D6", 12.5f) {
                 runModeActive = false
                 updateRunButtonStyle()
                 NativeBridge.nativePushKey(NativeBridge.KEY_ESC)
@@ -308,14 +343,14 @@ class MainActivity : Activity(), NativeBridge.Callback {
         // Row 2: Space, 走る (.)
         val r2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r2.addView(
-            makeKeyButton("Space 続", "#223042", "#E6EDF3", 13f) {
+            makeKeyButton("Space 続", "#223042", "#E6EDF3", 12.5f) {
                 NativeBridge.nativePushKey(NativeBridge.KEY_SPACE)
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                 setMargins(dp(2), dp(2), dp(2), dp(2))
             }
         )
-        runToggleButton = makeKeyButton("走る (.)", "#223042", "#E6EDF3", 13f) {
+        runToggleButton = makeKeyButton("走る (.)", "#223042", "#E6EDF3", 12.5f) {
             runModeActive = !runModeActive
             updateRunButtonStyle()
         }
@@ -327,31 +362,183 @@ class MainActivity : Activity(), NativeBridge.Callback {
         )
         actionCol.addView(r2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Row 3: 持物 i, 魔法 m, 調べる l
+        // Row 3: 持物 i, 魔法 m, 123 数字パッド切替
         val r3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val row3Buttons = listOf(
-            "持物 i" to 'i'.code,
-            "魔法 m" to 'm'.code,
-            "見る l" to 'l'.code
+        r3.addView(
+            makeKeyButton("持物 i", "#1E2530", "#D2DCE6", 12f) {
+                NativeBridge.nativePushKey('i'.code)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
         )
-        for ((lbl, code) in row3Buttons) {
-            r3.addView(
-                makeKeyButton(lbl, "#1E2530", "#D2DCE6", 12f) {
-                    NativeBridge.nativePushKey(code)
-                },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                    setMargins(dp(2), dp(2), dp(2), dp(2))
-                }
-            )
-        }
+        r3.addView(
+            makeKeyButton("魔法 m", "#1E2530", "#D2DCE6", 12f) {
+                NativeBridge.nativePushKey('m'.code)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+        )
+        r3.addView(
+            makeKeyButton("123 数字", "#27374D", "#FFD580", 12f) {
+                toggleNumpadMode()
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+        )
         actionCol.addView(r3, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         container.addView(
             actionCol,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.25f)
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.22f)
         )
 
         return container
+    }
+
+    private fun buildNumpad(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F141A"))
+            setPadding(dp(6), dp(4), dp(6), dp(6))
+        }
+
+        val numRows = listOf(
+            listOf("7", "8", "9", "⌫ 削除"),
+            listOf("4", "5", "6", "↵ 決定"),
+            listOf("1", "2", "3", "ESC 取消"),
+            listOf("0", "00", "* 全/敵", "← 移動")
+        )
+
+        for (spec in numRows) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (label in spec) {
+                val (bgHex, textHex, textSp) = when (label) {
+                    "↵ 決定" -> Triple("#2E4C3E", "#C8FFD8", 13.5f)
+                    "ESC 取消" -> Triple("#4A2A2E", "#FFD0D6", 13.5f)
+                    "⌫ 削除" -> Triple("#3A2E25", "#FFE0B2", 13.5f)
+                    "← 移動" -> Triple("#27374D", "#FFD580", 13.5f)
+                    "* 全/敵", "00" -> Triple("#222C3A", "#D2DCE6", 14f)
+                    else -> Triple("#1D2633", "#FFFFFF", 17f)
+                }
+
+                val btn = makeKeyButton(label, bgHex, textHex, textSp) {
+                    when (label) {
+                        "↵ 決定" -> NativeBridge.nativePushKey(NativeBridge.KEY_ENTER)
+                        "ESC 取消" -> NativeBridge.nativePushKey(NativeBridge.KEY_ESC)
+                        "← 移動" -> {
+                            numpadMode = false
+                            applyPadVisibility()
+                        }
+                        "00" -> {
+                            NativeBridge.nativePushKey('0'.code)
+                            NativeBridge.nativePushKey('0'.code)
+                        }
+                        "* 全/敵" -> NativeBridge.nativePushKey('*'.code)
+                        "⌫ 削除" -> NativeBridge.nativePushKey(NativeBridge.KEY_BACKSPACE)
+                        else -> NativeBridge.nativePushKey(label[0].code)
+                    }
+                }
+
+                if (label == "⌫ 削除") {
+                    attachHoldRepeat(
+                        button = btn,
+                        normalBgHex = bgHex,
+                        onStep = { NativeBridge.nativePushKey(NativeBridge.KEY_BACKSPACE) },
+                        shouldRepeatAfterFirst = { true }
+                    )
+                }
+
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(2))
+                }
+                row.addView(btn, lp)
+            }
+            container.addView(
+                row,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
+        }
+
+        return container
+    }
+
+    private fun getRepeatTimings(): Pair<Long, Long> {
+        return when (repeatSpeedMode) {
+            0 -> Pair(320L, 130L) // 遅い
+            2 -> Pair(180L, 55L)  // 速い
+            else -> Pair(240L, 85L) // 標準
+        }
+    }
+
+    private fun attachHoldRepeat(
+        button: Button,
+        normalBgHex: String,
+        onStep: () -> Unit,
+        shouldRepeatAfterFirst: (wasRunning: Boolean) -> Boolean
+    ) {
+        button.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    stopKeyRepeat()
+                    val wasRunning = runModeActive
+                    activeRepeatButton = button
+                    activeRepeatNormalBgHex = normalBgHex
+                    button.background = makeRoundedBg("#33547A", "#79C0FF", 7)
+                    onStep()
+
+                    if (shouldRepeatAfterFirst(wasRunning)) {
+                        val (initialDelay, interval) = getRepeatTimings()
+                        val runnable = object : Runnable {
+                            override fun run() {
+                                if (activeRepeatRunnable !== this) return
+                                onStep()
+                                repeatHandler.postDelayed(this, interval)
+                            }
+                        }
+                        activeRepeatRunnable = runnable
+                        repeatHandler.postDelayed(runnable, initialDelay)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val slop = dp(16).toFloat()
+                    val inside = event.x >= -slop && event.x <= v.width + slop &&
+                        event.y >= -slop && event.y <= v.height + slop
+                    if (!inside && activeRepeatButton === button) {
+                        stopKeyRepeat()
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (activeRepeatButton === button) {
+                        stopKeyRepeat()
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun stopKeyRepeat() {
+        activeRepeatRunnable?.let { repeatHandler.removeCallbacks(it) }
+        activeRepeatRunnable = null
+        activeRepeatButton?.let { btn ->
+            btn.background = makeRoundedBg(activeRepeatNormalBgHex, "#364150", 7)
+        }
+        activeRepeatButton = null
+    }
+
+    private fun toggleNumpadMode() {
+        stopKeyRepeat()
+        numpadMode = !numpadMode
+        applyPadVisibility()
     }
 
     private fun makeToolbarButton(label: String, onClick: () -> Unit): Button {
@@ -361,16 +548,16 @@ class MainActivity : Activity(), NativeBridge.Callback {
             textSize = 11.5f
             setTextColor(Color.parseColor("#E6EDF3"))
             background = makeRoundedBg("#21262D", "#30363D", 6)
-            setPadding(dp(8), 0, dp(8), 0)
-            minWidth = dp(38)
-            minimumWidth = dp(38)
+            setPadding(dp(7), 0, dp(7), 0)
+            minWidth = dp(34)
+            minimumWidth = dp(34)
             minHeight = dp(28)
             minimumHeight = dp(28)
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(28)
             ).apply {
-                setMargins(dp(3), 0, dp(3), 0)
+                setMargins(dp(2), 0, dp(2), 0)
             }
             layoutParams = lp
             setOnClickListener { onClick() }
@@ -420,21 +607,33 @@ class MainActivity : Activity(), NativeBridge.Callback {
     }
 
     private fun applyPadVisibility() {
-        when (padMode) {
-            2 -> {
-                quickBarScroll.visibility = View.VISIBLE
-                padContainer.visibility = View.VISIBLE
-                padToggleButton.text = "Pad:全"
-            }
-            1 -> {
-                quickBarScroll.visibility = View.VISIBLE
-                padContainer.visibility = View.GONE
-                padToggleButton.text = "Pad:小"
-            }
-            else -> {
-                quickBarScroll.visibility = View.GONE
-                padContainer.visibility = View.GONE
-                padToggleButton.text = "Pad:無"
+        stopKeyRepeat()
+        if (numpadMode) {
+            quickBarScroll.visibility = View.VISIBLE
+            padContainer.visibility = View.GONE
+            numpadContainer.visibility = View.VISIBLE
+            numpadToggleButton.background = makeRoundedBg("#2B4C7E", "#79C0FF", 6)
+            numpadToggleButton.setTextColor(Color.WHITE)
+        } else {
+            numpadContainer.visibility = View.GONE
+            numpadToggleButton.background = makeRoundedBg("#21262D", "#30363D", 6)
+            numpadToggleButton.setTextColor(Color.parseColor("#E6EDF3"))
+            when (padMode) {
+                2 -> {
+                    quickBarScroll.visibility = View.VISIBLE
+                    padContainer.visibility = View.VISIBLE
+                    padToggleButton.text = "Pad:全"
+                }
+                1 -> {
+                    quickBarScroll.visibility = View.VISIBLE
+                    padContainer.visibility = View.GONE
+                    padToggleButton.text = "Pad:小"
+                }
+                else -> {
+                    quickBarScroll.visibility = View.GONE
+                    padContainer.visibility = View.GONE
+                    padToggleButton.text = "Pad:無"
+                }
             }
         }
     }
@@ -492,11 +691,18 @@ class MainActivity : Activity(), NativeBridge.Callback {
     }
 
     private fun showOptionsMenu() {
+        stopKeyRepeat()
+        val speedLabel = when (repeatSpeedMode) {
+            0 -> "遅い"
+            2 -> "速い"
+            else -> "標準"
+        }
         val items = arrayOf(
             "セーブして終了 (Ctrl+X)",
             "セーブのみ (Ctrl+S)",
             "画面を再描画 (Ctrl+R)",
             "文字サイズを自動フィットにリセット",
+            "長押し移動の速度（現在: $speedLabel）",
             "セーブデータ選択 / キャラ名変更",
             "操作ヘルプ"
         )
@@ -509,11 +715,25 @@ class MainActivity : Activity(), NativeBridge.Callback {
                     1 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
                     2 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
                     3 -> terminalView.resetZoom()
-                    4 -> showSaveSelectorDialog()
-                    5 -> showHelpDialog()
+                    4 -> showRepeatSpeedDialog()
+                    5 -> showSaveSelectorDialog()
+                    6 -> showHelpDialog()
                 }
             }
             .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun showRepeatSpeedDialog() {
+        val choices = arrayOf("遅い（安全・誤歩防止）", "標準", "速い（サクサク移動）")
+        AlertDialog.Builder(this)
+            .setTitle("長押し移動の速度")
+            .setSingleChoiceItems(choices, repeatSpeedMode) { dialog, which ->
+                repeatSpeedMode = which
+                prefs.edit().putInt("repeat_speed", repeatSpeedMode).apply()
+                dialog.dismiss()
+            }
+            .setNegativeButton("キャンセル", null)
             .show()
     }
 
@@ -558,8 +778,10 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private fun showHelpDialog() {
         val msg = """
             【基本操作】
-            ・左下の8方向パッド、または画面スワイプで移動します。
-            ・画面タップで Space（メッセージ送り/決定）を送ります。
+            ・左下の8方向パッドはタップで1歩、押しっぱなしで連続移動します（メニューから速度変更可）。
+            ・8方向パッドにはテンキー数字(1〜9)も併記しているため、そのまま数字選択にも使えます。
+            ・「123」ボタンで専用の数字テンキー（0〜9・00・*・削除・決定）へワンタップ切替できます。
+            ・画面タップで Space（メッセージ送り/決定）、スワイプでも8方向移動できます。
             ・「↵ 決定/Menu」で変愚蛮怒の統一コマンドメニューを開けます。
             ・「走る (.)」を押してから方向を選ぶとダッシュします。
             ・「KB」ボタンでソフトキーボードを開き、日本語の名前入力や任意のキー入力ができます。
@@ -586,6 +808,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     }
 
     private fun relaunchApp(newGame: Boolean) {
+        stopKeyRepeat()
         prefs.edit().putBoolean("pending_new_game", newGame).commit()
         val intent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
@@ -599,6 +822,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     override fun onGameEnded(message: String) {
         runOnUiThread {
+            stopKeyRepeat()
             if (isFinishing || isDestroyed) return@runOnUiThread
             val displayMsg = if (message.isBlank() || message == "shutdown") {
                 "ゲームを終了しました。"
@@ -644,7 +868,13 @@ class MainActivity : Activity(), NativeBridge.Callback {
         return super.onKeyDown(keyCode, event)
     }
 
+    override fun onPause() {
+        stopKeyRepeat()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        stopKeyRepeat()
         if (isFinishing) {
             NativeBridge.nativeRequestShutdown()
         }
