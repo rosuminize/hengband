@@ -1,0 +1,10 @@
+# File: pref-android.prf
+#
+# Android 向け既定オプション設定
+# pref.prf (pref-opt.prf) の後に自動で読み込まれます。
+
+# 常にアイテムを拾う (自動拾い)
+Y:always_pickup
+
+# 常にプレイヤーを中心に置く
+Y:center_player

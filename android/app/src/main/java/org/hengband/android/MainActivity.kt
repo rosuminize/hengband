@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -49,6 +50,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var runModeActive = false
     private var numpadMode = false
     private var padMode = 2 // 2 = full (quick bar + D-pad), 1 = compact (quick bar only), 0 = hidden
+    private var padSizeMode = 1 // 0 = small, 1 = normal (large & comfy), 2 = extra large
     private var repeatSpeedMode = 1 // 0 = slow, 1 = normal, 2 = fast
     private var currentPlayerName = "PLAYER"
 
@@ -60,6 +62,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
         currentPlayerName = prefs.getString("player_name", "PLAYER") ?: "PLAYER"
         padMode = prefs.getInt("pad_mode", 2)
+        padSizeMode = prefs.getInt("pad_size", 1).coerceIn(0, 2)
         repeatSpeedMode = prefs.getInt("repeat_speed", 1).coerceIn(0, 2)
         val startNewGame = prefs.getBoolean("pending_new_game", false)
         if (startNewGame) {
@@ -67,6 +70,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
 
         setContentView(buildRootView())
+        applyPadSize()
         applyPadVisibility()
         extractAssetsAndStart(newGame = startNewGame)
     }
@@ -81,7 +85,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         // 上部ツールバー
         root.addView(
             buildTopBar(),
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38))
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
         )
 
         // 中央: 端末描画 + 起動オーバーレイ
@@ -125,14 +129,14 @@ class MainActivity : Activity(), NativeBridge.Callback {
         quickBarScroll = buildQuickKeyBar()
         root.addView(
             quickBarScroll,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
         )
 
         // 下部 8方向パッド + アクションパネル
         padContainer = buildControlPad()
         root.addView(
             padContainer,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(152))
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220))
         )
 
         // 下部 専用テンキー (数字入力モード)
@@ -140,7 +144,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         numpadContainer.visibility = View.GONE
         root.addView(
             numpadContainer,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(156))
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(248))
         )
 
         return root
@@ -245,17 +249,17 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 label = label,
                 bgHex = if (isPrimary) "#2B3A4E" else "#1E2530",
                 textHex = if (isPrimary) "#FFD580" else "#E6EDF3",
-                textSp = 12f,
+                textSp = 13.5f,
                 onClick = action
             )
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.MATCH_PARENT
             ).apply {
-                setMargins(dp(2), 0, dp(2), 0)
+                setMargins(dp(3), 0, dp(3), 0)
             }
-            btn.minWidth = dp(42)
-            btn.setPadding(dp(8), 0, dp(8), 0)
+            btn.minWidth = dp(50)
+            btn.setPadding(dp(10), 0, dp(10), 0)
             row.addView(btn, lp)
         }
 
@@ -267,17 +271,17 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#0F141A"))
-            setPadding(dp(6), dp(4), dp(6), dp(6))
+            setPadding(dp(6), dp(5), dp(6), dp(8))
         }
 
-        // 左側: 3x3 8方向パッド（長押し連続移動＋テンキー数字併記）
+        // 左側: 3x3 8方向パッド（大きく押しやすい正方形寄りレイアウト＋長押し連続移動＋数字併記）
         val dpadGrid = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         val dpadRows = listOf(
-            listOf("↖7" to '7', "↑8" to '8', "↗9" to '9'),
-            listOf("←4" to '4', "・5" to '5', "→6" to '6'),
-            listOf("↙1" to '1', "↓2" to '2', "↘3" to '3')
+            listOf("↖ 7" to '7', "↑ 8" to '8', "↗ 9" to '9'),
+            listOf("← 4" to '4', "・ 5" to '5', "→ 6" to '6'),
+            listOf("↙ 1" to '1', "↓ 2" to '2', "↘ 3" to '3')
         )
         for (rowSpec in dpadRows) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -287,8 +291,10 @@ class MainActivity : Activity(), NativeBridge.Callback {
                     label = symbol,
                     bgHex = bgHex,
                     textHex = "#F0F6FC",
-                    textSp = 15f
-                ) {}
+                    textSp = 18.5f
+                ) {}.apply {
+                    typeface = Typeface.DEFAULT_BOLD
+                }
                 attachHoldRepeat(
                     button = btn,
                     normalBgHex = bgHex,
@@ -296,7 +302,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
                     shouldRepeatAfterFirst = { wasRunning -> !wasRunning }
                 )
                 val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                    setMargins(dp(2), dp(2), dp(2), dp(2))
+                    setMargins(dp(3), dp(3), dp(3), dp(3))
                 }
                 row.addView(btn, lp)
             }
@@ -307,7 +313,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
         container.addView(
             dpadGrid,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.18f)
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.45f)
         )
 
         // 中央スペーサー
@@ -321,21 +327,21 @@ class MainActivity : Activity(), NativeBridge.Callback {
         // Row 1: ↵ 決定/メニュー, ESC
         val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r1.addView(
-            makeKeyButton("↵ 決定/Menu", "#2E4C3E", "#C8FFD8", 12.5f) {
+            makeKeyButton("↵ 決定/Menu", "#2E4C3E", "#C8FFD8", 13.5f) {
                 NativeBridge.nativePushKey(NativeBridge.KEY_ENTER)
-            },
+            }.apply { typeface = Typeface.DEFAULT_BOLD },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.2f).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+                setMargins(dp(3), dp(3), dp(3), dp(3))
             }
         )
         r1.addView(
-            makeKeyButton("ESC 取消", "#4A2A2E", "#FFD0D6", 12.5f) {
+            makeKeyButton("ESC 取消", "#4A2A2E", "#FFD0D6", 13.5f) {
                 runModeActive = false
                 updateRunButtonStyle()
                 NativeBridge.nativePushKey(NativeBridge.KEY_ESC)
-            },
+            }.apply { typeface = Typeface.DEFAULT_BOLD },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+                setMargins(dp(3), dp(3), dp(3), dp(3))
             }
         )
         actionCol.addView(r1, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -343,21 +349,21 @@ class MainActivity : Activity(), NativeBridge.Callback {
         // Row 2: Space, 走る (.)
         val r2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r2.addView(
-            makeKeyButton("Space 続", "#223042", "#E6EDF3", 12.5f) {
+            makeKeyButton("Space 続", "#223042", "#E6EDF3", 13.5f) {
                 NativeBridge.nativePushKey(NativeBridge.KEY_SPACE)
-            },
+            }.apply { typeface = Typeface.DEFAULT_BOLD },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+                setMargins(dp(3), dp(3), dp(3), dp(3))
             }
         )
-        runToggleButton = makeKeyButton("走る (.)", "#223042", "#E6EDF3", 12.5f) {
+        runToggleButton = makeKeyButton("走る (.)", "#223042", "#E6EDF3", 13.5f) {
             runModeActive = !runModeActive
             updateRunButtonStyle()
-        }
+        }.apply { typeface = Typeface.DEFAULT_BOLD }
         r2.addView(
             runToggleButton,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+                setMargins(dp(3), dp(3), dp(3), dp(3))
             }
         )
         actionCol.addView(r2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -365,34 +371,34 @@ class MainActivity : Activity(), NativeBridge.Callback {
         // Row 3: 持物 i, 魔法 m, 123 数字パッド切替
         val r3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r3.addView(
-            makeKeyButton("持物 i", "#1E2530", "#D2DCE6", 12f) {
+            makeKeyButton("持物 i", "#1E2530", "#D2DCE6", 13f) {
                 NativeBridge.nativePushKey('i'.code)
-            },
+            }.apply { typeface = Typeface.DEFAULT_BOLD },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+                setMargins(dp(3), dp(3), dp(3), dp(3))
             }
         )
         r3.addView(
-            makeKeyButton("魔法 m", "#1E2530", "#D2DCE6", 12f) {
+            makeKeyButton("魔法 m", "#1E2530", "#D2DCE6", 13f) {
                 NativeBridge.nativePushKey('m'.code)
-            },
+            }.apply { typeface = Typeface.DEFAULT_BOLD },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+                setMargins(dp(3), dp(3), dp(3), dp(3))
             }
         )
         r3.addView(
-            makeKeyButton("123 数字", "#27374D", "#FFD580", 12f) {
+            makeKeyButton("123", "#27374D", "#FFD580", 14.5f) {
                 toggleNumpadMode()
-            },
+            }.apply { typeface = Typeface.DEFAULT_BOLD },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+                setMargins(dp(3), dp(3), dp(3), dp(3))
             }
         )
         actionCol.addView(r3, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         container.addView(
             actionCol,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.22f)
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f)
         )
 
         return container
@@ -402,7 +408,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0F141A"))
-            setPadding(dp(6), dp(4), dp(6), dp(6))
+            setPadding(dp(6), dp(5), dp(6), dp(8))
         }
 
         val numRows = listOf(
@@ -416,12 +422,12 @@ class MainActivity : Activity(), NativeBridge.Callback {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for (label in spec) {
                 val (bgHex, textHex, textSp) = when (label) {
-                    "↵ 決定" -> Triple("#2E4C3E", "#C8FFD8", 13.5f)
-                    "ESC 取消" -> Triple("#4A2A2E", "#FFD0D6", 13.5f)
-                    "⌫ 削除" -> Triple("#3A2E25", "#FFE0B2", 13.5f)
-                    "← 移動" -> Triple("#27374D", "#FFD580", 13.5f)
-                    "* 全/敵", "00" -> Triple("#222C3A", "#D2DCE6", 14f)
-                    else -> Triple("#1D2633", "#FFFFFF", 17f)
+                    "↵ 決定" -> Triple("#2E4C3E", "#C8FFD8", 15f)
+                    "ESC 取消" -> Triple("#4A2A2E", "#FFD0D6", 15f)
+                    "⌫ 削除" -> Triple("#3A2E25", "#FFE0B2", 15f)
+                    "← 移動" -> Triple("#27374D", "#FFD580", 15f)
+                    "* 全/敵", "00" -> Triple("#222C3A", "#D2DCE6", 16.5f)
+                    else -> Triple("#1D2633", "#FFFFFF", 22f)
                 }
 
                 val btn = makeKeyButton(label, bgHex, textHex, textSp) {
@@ -440,6 +446,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
                         "⌫ 削除" -> NativeBridge.nativePushKey(NativeBridge.KEY_BACKSPACE)
                         else -> NativeBridge.nativePushKey(label[0].code)
                     }
+                }.apply {
+                    typeface = Typeface.DEFAULT_BOLD
                 }
 
                 if (label == "⌫ 削除") {
@@ -452,7 +460,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 }
 
                 val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                    setMargins(dp(2), dp(2), dp(2), dp(2))
+                    setMargins(dp(3), dp(3), dp(3), dp(3))
                 }
                 row.addView(btn, lp)
             }
@@ -606,6 +614,32 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
     }
 
+    private fun applyPadSize() {
+        val screenHeightPx = resources.displayMetrics.heightPixels
+        val maxPadPx = (screenHeightPx * 0.48f).toInt().coerceAtLeast(dp(140))
+
+        val (quickDp, dpadDp, numpadDp) = when (padSizeMode) {
+            0 -> Triple(44, 168, 192) // 小
+            2 -> Triple(52, 264, 292) // 大
+            else -> Triple(48, 220, 248) // 標準（大きめ）
+        }
+
+        quickBarScroll.layoutParams = (quickBarScroll.layoutParams as LinearLayout.LayoutParams).apply {
+            height = dp(quickDp)
+        }
+        padContainer.layoutParams = (padContainer.layoutParams as LinearLayout.LayoutParams).apply {
+            height = minOf(dp(dpadDp), maxPadPx)
+        }
+        numpadContainer.layoutParams = (numpadContainer.layoutParams as LinearLayout.LayoutParams).apply {
+            height = minOf(dp(numpadDp), maxPadPx)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyPadSize()
+    }
+
     private fun applyPadVisibility() {
         stopKeyRepeat()
         if (numpadMode) {
@@ -697,11 +731,17 @@ class MainActivity : Activity(), NativeBridge.Callback {
             2 -> "速い"
             else -> "標準"
         }
+        val sizeLabel = when (padSizeMode) {
+            0 -> "小"
+            2 -> "大"
+            else -> "標準"
+        }
         val items = arrayOf(
             "セーブして終了 (Ctrl+X)",
             "セーブのみ (Ctrl+S)",
             "画面を再描画 (Ctrl+R)",
             "文字サイズを自動フィットにリセット",
+            "パッド・テンキーの大きさ（現在: $sizeLabel）",
             "長押し移動の速度（現在: $speedLabel）",
             "セーブデータ選択 / キャラ名変更",
             "操作ヘルプ"
@@ -715,12 +755,27 @@ class MainActivity : Activity(), NativeBridge.Callback {
                     1 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
                     2 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
                     3 -> terminalView.resetZoom()
-                    4 -> showRepeatSpeedDialog()
-                    5 -> showSaveSelectorDialog()
-                    6 -> showHelpDialog()
+                    4 -> showPadSizeDialog()
+                    5 -> showRepeatSpeedDialog()
+                    6 -> showSaveSelectorDialog()
+                    7 -> showHelpDialog()
                 }
             }
             .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun showPadSizeDialog() {
+        val choices = arrayOf("小（コンパクト・横画面向け）", "標準（大きめ・おすすめ）", "大（特大・押しやすさ重視）")
+        AlertDialog.Builder(this)
+            .setTitle("パッド・テンキーの大きさ")
+            .setSingleChoiceItems(choices, padSizeMode) { dialog, which ->
+                padSizeMode = which
+                prefs.edit().putInt("pad_size", padSizeMode).apply()
+                applyPadSize()
+                dialog.dismiss()
+            }
+            .setNegativeButton("キャンセル", null)
             .show()
     }
 

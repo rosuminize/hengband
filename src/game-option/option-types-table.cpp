@@ -64,7 +64,11 @@ const std::vector<GameOption> option_info = validate_option_info({
     /*** Input Options ***/
     { &rogue_like_commands, false, GameOptionType::ROGUE_LIKE_COMMANDS, "rogue_like_commands", _("ローグ風キー配置を使用する", "Rogue-like commands"), GameOptionPage::INPUT },
 
+#ifdef __ANDROID__
+    { &always_pickup, true, GameOptionType::ALWAYS_PICKUP, "always_pickup", _("常にアイテムを拾う", "Pick things up by default"), GameOptionPage::INPUT },
+#else
     { &always_pickup, false, GameOptionType::ALWAYS_PICKUP, "always_pickup", _("常にアイテムを拾う", "Pick things up by default"), GameOptionPage::INPUT },
+#endif
 
     { &carry_query_flag, false, GameOptionType::CARRY_QUERY_FLAG, "carry_query_flag", _("アイテムを拾う前に確認する", "Prompt before picking things up"), GameOptionPage::INPUT },
 
@@ -105,7 +109,11 @@ const std::vector<GameOption> option_info = validate_option_info({
         _("エディタ内でテンキーをカーソルキーとして使う", "Use numpad keys as cursor keys in editor mode"), GameOptionPage::INPUT },
 
     /*** Map Screen Options ***/
+#ifdef __ANDROID__
+    { &center_player, true, GameOptionType::CENTER_PLAYER, "center_player", _("常にプレイヤーを中心に置く(*遅い*)", "Center map while walking (*slow*)"), GameOptionPage::MAPSCREEN },
+#else
     { &center_player, false, GameOptionType::CENTER_PLAYER, "center_player", _("常にプレイヤーを中心に置く(*遅い*)", "Center map while walking (*slow*)"), GameOptionPage::MAPSCREEN },
+#endif
 
     { &center_running, true, GameOptionType::CENTER_RUNNING, "center_running", _("走っている時でも中心に置く", "Centering even while running"), GameOptionPage::MAPSCREEN },
 
