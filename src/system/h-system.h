@@ -22,6 +22,12 @@
 
 #ifdef _WIN32
   #include <io.h>
+#elif defined(__ANDROID__)
+  #include <sys/file.h>
+  #include <sys/param.h>
+  #include <sys/stat.h>
+  #include <sys/types.h>
+  #include <unistd.h>
 #else
   #ifdef SET_UID
     #include <pwd.h>

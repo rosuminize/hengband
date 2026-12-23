@@ -14,9 +14,10 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
-#else
+#elif !defined(__ANDROID__) || (defined(__ANDROID_API__) && (__ANDROID_API__ >= 28))
 #include <cerrno>
 #include <iconv.h>
+#define HENGBAND_USE_ICONV 1
 #endif
 #endif
 
@@ -252,7 +253,7 @@ size_t unreadable_char_length(std::string_view str, size_t pos, CharacterEncodin
     return has_legacy_trail_bytes(str.substr(pos, char_len), encoding) ? char_len : 1;
 }
 
-#ifndef _WIN32
+#ifdef HENGBAND_USE_ICONV
 /*!
  * @brief EUC-JP の文字列で、先頭バイトの後ろに文字の続きとして読めないバイトが続く位置を探す
  * @param str 探す文字列
@@ -369,7 +370,7 @@ tl::optional<std::string> legacy_to_utf8(std::string_view str, CharacterEncoding
 
     return utf8;
 }
-#else
+#elif defined(HENGBAND_USE_ICONV)
 /*!
  * @brief 旧版のデータの文字列を、iconv で UTF-8 に変換する
  * @param str 変換する文字列
@@ -453,6 +454,17 @@ tl::optional<std::string> legacy_to_utf8(std::string_view str, CharacterEncoding
     }
 
     return utf8;
+}
+#else
+tl::optional<std::string> legacy_to_utf8(std::string_view str, CharacterEncoding encoding, bool replace_invalid)
+{
+    (void)encoding;
+    (void)replace_invalid;
+    if (str.empty()) {
+        return std::string();
+    }
+
+    return tl::nullopt;
 }
 #endif
 
@@ -691,7 +703,7 @@ tl::optional<std::string> encode_euc_jp(std::string &utf8)
     }
 
     return euc;
-#else
+#elif defined(HENGBAND_USE_ICONV)
     static const auto cd = iconv_open("EUC-JP", "UTF-8");
     if (cd == reinterpret_cast<iconv_t>(-1)) {
         return tl::nullopt;
@@ -710,6 +722,9 @@ tl::optional<std::string> encode_euc_jp(std::string &utf8)
 
     euc.resize(euc.length() - outlen_left);
     return euc;
+#else
+    (void)utf8;
+    return tl::nullopt;
 #endif
 }
 

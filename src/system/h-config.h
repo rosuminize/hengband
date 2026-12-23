@@ -23,6 +23,14 @@ constexpr auto MAINTAINER = "echizen@users.sourceforge.jp";
 #undef PATH_SEP
 #ifdef _WIN32
   #define PATH_SEP "\\"
+#elif defined(__ANDROID__)
+  #define PATH_SEP "/"
+  #ifndef HAVE_USLEEP
+    #define HAVE_USLEEP 1
+  #endif
+  #ifndef DEFAULT_LIB_PATH
+    #define DEFAULT_LIB_PATH "./lib/"
+  #endif
 #else
   #define PATH_SEP "/"
   #define SET_UID

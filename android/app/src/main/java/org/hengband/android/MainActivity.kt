@@ -1,0 +1,658 @@
+package org.hengband.android
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.os.Process
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.util.concurrent.Executors
+
+class MainActivity : Activity(), NativeBridge.Callback {
+
+    private lateinit var terminalView: TerminalView
+    private lateinit var statusOverlay: TextView
+    private lateinit var quickBarScroll: HorizontalScrollView
+    private lateinit var padContainer: LinearLayout
+    private lateinit var runToggleButton: Button
+    private lateinit var termCycleButton: Button
+    private lateinit var padToggleButton: Button
+
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private var extractedLibDir: File? = null
+    private var runModeActive = false
+    private var padMode = 2 // 2 = full (quick bar + D-pad), 1 = compact (quick bar only), 0 = hidden
+    private var currentPlayerName = "PLAYER"
+
+    private val prefs by lazy { getSharedPreferences("hengband_prefs", Context.MODE_PRIVATE) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        currentPlayerName = prefs.getString("player_name", "PLAYER") ?: "PLAYER"
+        padMode = prefs.getInt("pad_mode", 2)
+        val startNewGame = prefs.getBoolean("pending_new_game", false)
+        if (startNewGame) {
+            prefs.edit().putBoolean("pending_new_game", false).apply()
+        }
+
+        setContentView(buildRootView())
+        applyPadVisibility()
+        extractAssetsAndStart(newGame = startNewGame)
+    }
+
+    private fun buildRootView(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D1117"))
+            fitsSystemWindows = true
+        }
+
+        // 上部ツールバー
+        root.addView(
+            buildTopBar(),
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38))
+        )
+
+        // 中央: 端末描画 + 起動オーバーレイ
+        val centerFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        terminalView = TerminalView(this).apply {
+            onDirectionInput = { dir -> sendDirection(dir) }
+            onTapAction = { NativeBridge.nativePushKey(NativeBridge.KEY_SPACE) }
+        }
+        centerFrame.addView(
+            terminalView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        statusOverlay = TextView(this).apply {
+            text = "データファイルを展開しています..."
+            setTextColor(Color.parseColor("#E6EDF3"))
+            setBackgroundColor(Color.argb(210, 13, 17, 23))
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        centerFrame.addView(
+            statusOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        root.addView(
+            centerFrame,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        // クイックコマンドバー（横スクロール）
+        quickBarScroll = buildQuickKeyBar()
+        root.addView(
+            quickBarScroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
+        )
+
+        // 下部 8方向パッド + アクションパネル
+        padContainer = buildControlPad()
+        root.addView(
+            padContainer,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(148))
+        )
+
+        return root
+    }
+
+    private fun buildTopBar(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#161B22"))
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+
+        val title = TextView(this).apply {
+            text = "変愚蛮怒"
+            setTextColor(Color.parseColor("#F0C674"))
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), 0, dp(8), 0)
+        }
+        bar.addView(title)
+
+        termCycleButton = makeToolbarButton("Main") {
+            val next = (terminalView.activeTermIndex + 1) % 4
+            terminalView.activeTermIndex = next
+            termCycleButton.text = if (next == 0) "Main" else "T$next"
+        }
+        bar.addView(termCycleButton)
+
+        val spacer = View(this)
+        bar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+
+        bar.addView(makeToolbarButton("A-") { terminalView.adjustZoom(-0.12f) })
+        bar.addView(makeToolbarButton("A+") { terminalView.adjustZoom(0.12f) })
+
+        padToggleButton = makeToolbarButton("Pad") {
+            padMode = (padMode + 2) % 3 // 2 -> 1 -> 0 -> 2
+            prefs.edit().putInt("pad_mode", padMode).apply()
+            applyPadVisibility()
+        }
+        bar.addView(padToggleButton)
+
+        bar.addView(makeToolbarButton("KB") { toggleSoftKeyboard() })
+        bar.addView(makeToolbarButton("Menu") { showOptionsMenu() })
+
+        return bar
+    }
+
+    private fun buildQuickKeyBar(): HorizontalScrollView {
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setBackgroundColor(Color.parseColor("#11161D"))
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(3), dp(4), dp(3))
+        }
+
+        val keys: List<Pair<String, () -> Unit>> = listOf(
+            "↵Menu" to { NativeBridge.nativePushKey(NativeBridge.KEY_ENTER) },
+            "ESC" to { NativeBridge.nativePushKey(NativeBridge.KEY_ESC) },
+            "Space" to { NativeBridge.nativePushKey(NativeBridge.KEY_SPACE) },
+            "y" to { NativeBridge.nativePushKey('y'.code) },
+            "n" to { NativeBridge.nativePushKey('n'.code) },
+            "Tab" to { NativeBridge.nativePushKey(NativeBridge.KEY_TAB) },
+            "i 持物" to { NativeBridge.nativePushKey('i'.code) },
+            "e 装備" to { NativeBridge.nativePushKey('e'.code) },
+            "m 魔法" to { NativeBridge.nativePushKey('m'.code) },
+            "g 拾う" to { NativeBridge.nativePushKey('g'.code) },
+            "r 巻物" to { NativeBridge.nativePushKey('r'.code) },
+            "q 薬" to { NativeBridge.nativePushKey('q'.code) },
+            "f 射撃" to { NativeBridge.nativePushKey('f'.code) },
+            "l 見る" to { NativeBridge.nativePushKey('l'.code) },
+            "s 探索" to { NativeBridge.nativePushKey('s'.code) },
+            "R 休む" to { NativeBridge.nativePushKey('R'.code) },
+            "o 開く" to { NativeBridge.nativePushKey('o'.code) },
+            "c 閉" to { NativeBridge.nativePushKey('c'.code) },
+            "< 上り" to { NativeBridge.nativePushKey('<'.code) },
+            "> 下り" to { NativeBridge.nativePushKey('>'.code) },
+            "C 状態" to { NativeBridge.nativePushKey('C'.code) },
+            "M 地図" to { NativeBridge.nativePushKey('M'.code) },
+            "= 設定" to { NativeBridge.nativePushKey('='.code) },
+            "^P 履歴" to { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_P) },
+            "^R 再描" to { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R) },
+            "^X 保存" to { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X) }
+        )
+
+        for ((label, action) in keys) {
+            val isPrimary = label == "↵Menu" || label == "ESC"
+            val btn = makeKeyButton(
+                label = label,
+                bgHex = if (isPrimary) "#2B3A4E" else "#1E2530",
+                textHex = if (isPrimary) "#FFD580" else "#E6EDF3",
+                textSp = 12f,
+                onClick = action
+            )
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+            btn.minWidth = dp(44)
+            btn.setPadding(dp(8), 0, dp(8), 0)
+            row.addView(btn, lp)
+        }
+
+        scroll.addView(row)
+        return scroll
+    }
+
+    private fun buildControlPad(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#0F141A"))
+            setPadding(dp(6), dp(4), dp(6), dp(6))
+        }
+
+        // 左側: 3x3 8方向パッド
+        val dpadGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val dpadRows = listOf(
+            listOf("↖" to '7', "↑" to '8', "↗" to '9'),
+            listOf("←" to '4', "・" to '5', "→" to '6'),
+            listOf("↙" to '1', "↓" to '2', "↘" to '3')
+        )
+        for (rowSpec in dpadRows) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((symbol, dirChar) in rowSpec) {
+                val btn = makeKeyButton(
+                    label = symbol,
+                    bgHex = if (dirChar == '5') "#252D38" else "#1D2633",
+                    textHex = "#F0F6FC",
+                    textSp = 17f
+                ) {
+                    sendDirection(dirChar)
+                }
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(2))
+                }
+                row.addView(btn, lp)
+            }
+            dpadGrid.addView(
+                row,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
+        }
+        container.addView(
+            dpadGrid,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f)
+        )
+
+        // 中央スペーサー
+        container.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
+
+        // 右側: アクションボタン 2x3 グリッド
+        val actionCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Row 1: ↵ 決定/メニュー, ESC
+        val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        r1.addView(
+            makeKeyButton("↵ 決定/Menu", "#2E4C3E", "#C8FFD8", 13f) {
+                NativeBridge.nativePushKey(NativeBridge.KEY_ENTER)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.2f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+        )
+        r1.addView(
+            makeKeyButton("ESC 取消", "#4A2A2E", "#FFD0D6", 13f) {
+                runModeActive = false
+                updateRunButtonStyle()
+                NativeBridge.nativePushKey(NativeBridge.KEY_ESC)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+        )
+        actionCol.addView(r1, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Row 2: Space, 走る (.)
+        val r2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        r2.addView(
+            makeKeyButton("Space 続", "#223042", "#E6EDF3", 13f) {
+                NativeBridge.nativePushKey(NativeBridge.KEY_SPACE)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+        )
+        runToggleButton = makeKeyButton("走る (.)", "#223042", "#E6EDF3", 13f) {
+            runModeActive = !runModeActive
+            updateRunButtonStyle()
+        }
+        r2.addView(
+            runToggleButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+        )
+        actionCol.addView(r2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Row 3: 持物 i, 魔法 m, 調べる l
+        val r3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row3Buttons = listOf(
+            "持物 i" to 'i'.code,
+            "魔法 m" to 'm'.code,
+            "見る l" to 'l'.code
+        )
+        for ((lbl, code) in row3Buttons) {
+            r3.addView(
+                makeKeyButton(lbl, "#1E2530", "#D2DCE6", 12f) {
+                    NativeBridge.nativePushKey(code)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(2))
+                }
+            )
+        }
+        actionCol.addView(r3, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        container.addView(
+            actionCol,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.25f)
+        )
+
+        return container
+    }
+
+    private fun makeToolbarButton(label: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#E6EDF3"))
+            background = makeRoundedBg("#21262D", "#30363D", 6)
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = dp(38)
+            minimumWidth = dp(38)
+            minHeight = dp(28)
+            minimumHeight = dp(28)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(28)
+            ).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+            layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeKeyButton(
+        label: String,
+        bgHex: String,
+        textHex: String,
+        textSp: Float,
+        onClick: () -> Unit
+    ): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = textSp
+            setTextColor(Color.parseColor(textHex))
+            background = makeRoundedBg(bgHex, "#364150", 7)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeRoundedBg(fillHex: String, strokeHex: String, radiusDp: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            setStroke(dp(1), Color.parseColor(strokeHex))
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+    }
+
+    private fun updateRunButtonStyle() {
+        if (runModeActive) {
+            runToggleButton.text = "走る: ON"
+            runToggleButton.background = makeRoundedBg("#8A5A12", "#F0C674", 7)
+            runToggleButton.setTextColor(Color.WHITE)
+        } else {
+            runToggleButton.text = "走る (.)"
+            runToggleButton.background = makeRoundedBg("#223042", "#364150", 7)
+            runToggleButton.setTextColor(Color.parseColor("#E6EDF3"))
+        }
+    }
+
+    private fun applyPadVisibility() {
+        when (padMode) {
+            2 -> {
+                quickBarScroll.visibility = View.VISIBLE
+                padContainer.visibility = View.VISIBLE
+                padToggleButton.text = "Pad:全"
+            }
+            1 -> {
+                quickBarScroll.visibility = View.VISIBLE
+                padContainer.visibility = View.GONE
+                padToggleButton.text = "Pad:小"
+            }
+            else -> {
+                quickBarScroll.visibility = View.GONE
+                padContainer.visibility = View.GONE
+                padToggleButton.text = "Pad:無"
+            }
+        }
+    }
+
+    private fun sendDirection(dirChar: Char) {
+        if (runModeActive && dirChar != '5') {
+            NativeBridge.nativePushKey('.'.code)
+            NativeBridge.nativePushKey(dirChar.code)
+            runModeActive = false
+            updateRunButtonStyle()
+        } else {
+            NativeBridge.nativePushKey(dirChar.code)
+        }
+    }
+
+    private fun toggleSoftKeyboard() {
+        terminalView.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+    }
+
+    private fun extractAssetsAndStart(newGame: Boolean) {
+        statusOverlay.visibility = View.VISIBLE
+        statusOverlay.text = "変愚蛮怒のデータファイルを準備しています..."
+        bgExecutor.execute {
+            try {
+                val libDir = AssetExtractor.ensureLibExtracted(applicationContext)
+                extractedLibDir = libDir
+                runOnUiThread {
+                    statusOverlay.visibility = View.GONE
+                    startNativeGame(libDir, currentPlayerName, newGame)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    statusOverlay.visibility = View.VISIBLE
+                    statusOverlay.text = "データ展開エラー: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun startNativeGame(libDir: File, playerName: String, newGame: Boolean) {
+        val (cols, rows) = terminalView.getCurrentGridSize()
+        val ok = NativeBridge.nativeStartGame(
+            libPath = libDir.absolutePath,
+            playerName = playerName,
+            newGame = newGame,
+            initialCols = cols.coerceAtLeast(80),
+            initialRows = rows.coerceAtLeast(24),
+            callback = this
+        )
+        if (!ok && NativeBridge.nativeGetState() == NativeBridge.STATE_RUNNING) {
+            terminalView.postInvalidate()
+        }
+    }
+
+    private fun showOptionsMenu() {
+        val items = arrayOf(
+            "セーブして終了 (Ctrl+X)",
+            "セーブのみ (Ctrl+S)",
+            "画面を再描画 (Ctrl+R)",
+            "文字サイズを自動フィットにリセット",
+            "セーブデータ選択 / キャラ名変更",
+            "操作ヘルプ"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("変愚蛮怒 メニュー")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
+                    1 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
+                    2 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
+                    3 -> terminalView.resetZoom()
+                    4 -> showSaveSelectorDialog()
+                    5 -> showHelpDialog()
+                }
+            }
+            .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun showSaveSelectorDialog() {
+        val saveDir = extractedLibDir?.let { File(it, "save") }
+        val existingSaves = saveDir?.listFiles()
+            ?.filter { it.isFile && !it.name.startsWith(".") && it.name != "delete.me" }
+            ?.map { it.name }
+            ?.sorted()
+            ?: emptyList()
+
+        val input = EditText(this).apply {
+            setText(currentPlayerName)
+            hint = "プレイヤー名 (セーブファイル名)"
+            setSingleLine(true)
+        }
+
+        val info = if (existingSaves.isEmpty()) {
+            "現在のセーブファイルはありません。\n次回起動時のプレイヤー名を指定できます。"
+        } else {
+            "既存セーブ: ${existingSaves.joinToString(", ")}\n名前を変更して次回起動時に切り替えられます。"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("プレイヤー / セーブ設定")
+            .setMessage(info)
+            .setView(input)
+            .setPositiveButton("保存して次回適用") { _, _ ->
+                val name = input.text.toString().trim().ifEmpty { "PLAYER" }
+                currentPlayerName = name
+                prefs.edit().putString("player_name", name).apply()
+                Toast.makeText(
+                    this,
+                    "プレイヤー名を「$name」に設定しました。Ctrl+Xで終了後に再起動すると反映されます。",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun showHelpDialog() {
+        val msg = """
+            【基本操作】
+            ・左下の8方向パッド、または画面スワイプで移動します。
+            ・画面タップで Space（メッセージ送り/決定）を送ります。
+            ・「↵ 決定/Menu」で変愚蛮怒の統一コマンドメニューを開けます。
+            ・「走る (.)」を押してから方向を選ぶとダッシュします。
+            ・「KB」ボタンでソフトキーボードを開き、日本語の名前入力や任意のキー入力ができます。
+            ・戻るボタンは ESC（キャンセル）として動作します。
+            ・ゲームを終えるときは「^X 保存」またはメニューからセーブして終了してください。
+        """.trimIndent()
+
+        AlertDialog.Builder(this)
+            .setTitle("操作ヘルプ")
+            .setMessage(msg)
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    override fun onFrameUpdated(termIndex: Int) {
+        terminalView.notifyNativeFrameUpdated(termIndex)
+    }
+
+    override fun onGameLog(message: String) {
+        if (message.isBlank()) return
+        runOnUiThread {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun relaunchApp(newGame: Boolean) {
+        prefs.edit().putBoolean("pending_new_game", newGame).commit()
+        val intent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        if (intent != null) {
+            startActivity(intent)
+        }
+        finish()
+        Process.killProcess(Process.myPid())
+    }
+
+    override fun onGameEnded(message: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val displayMsg = if (message.isBlank() || message == "shutdown") {
+                "ゲームを終了しました。"
+            } else {
+                "ゲームを終了しました:\n$message"
+            }
+            AlertDialog.Builder(this)
+                .setTitle("変愚蛮怒")
+                .setMessage(displayMsg)
+                .setCancelable(false)
+                .setPositiveButton("もう一度起動") { _, _ ->
+                    relaunchApp(newGame = false)
+                }
+                .setNeutralButton("新規キャラ") { _, _ ->
+                    relaunchApp(newGame = true)
+                }
+                .setNegativeButton("アプリ終了") { _, _ ->
+                    finish()
+                    Process.killProcess(Process.myPid())
+                }
+                .show()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // 戻るキーはローグライクで頻用する ESC に割り当てる
+        if (NativeBridge.nativeGetState() == NativeBridge.STATE_RUNNING) {
+            NativeBridge.nativePushKey(NativeBridge.KEY_ESC)
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            onBackPressed()
+            return true
+        }
+        if (terminalView.handleKeyDown(keyCode, event)) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            NativeBridge.nativeRequestShutdown()
+        }
+        bgExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density + 0.5f).toInt()
+    }
+}

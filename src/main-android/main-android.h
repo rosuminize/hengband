@@ -1,0 +1,24 @@
+#pragma once
+
+/*!
+ * @file main-android.h
+ * @brief Android ネイティブフロントエンドの公開インタフェース
+ */
+
+#include <cstdint>
+#include <string_view>
+
+namespace hengband_android {
+
+constexpr int ANDROID_TERM_COUNT = 4;
+constexpr int32_t CELL_WIDE_FLAG = 0x40000000;
+constexpr int32_t CELL_WIDE_TRAIL = -1;
+
+enum class GameState : int {
+    IDLE = 0,
+    STARTING = 1,
+    RUNNING = 2,
+    ENDED = 3,
+};
+
+} // namespace hengband_android
