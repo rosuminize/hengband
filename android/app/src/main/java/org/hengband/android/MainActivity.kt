@@ -26,6 +26,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : Activity(), NativeBridge.Callback {
@@ -738,7 +741,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
         val items = arrayOf(
             "セーブして終了 (Ctrl+X)",
-            "セーブのみ (Ctrl+S)",
+            "今すぐセーブ＆自動退避 (Ctrl+S)",
+            "退避セーブから復活 / 履歴管理",
             "画面を再描画 (Ctrl+R)",
             "文字サイズを自動フィットにリセット",
             "パッド・テンキーの大きさ（現在: $sizeLabel）",
@@ -753,16 +757,158 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 when (which) {
                     0 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
                     1 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
-                    2 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
-                    3 -> terminalView.resetZoom()
-                    4 -> showPadSizeDialog()
-                    5 -> showRepeatSpeedDialog()
-                    6 -> showSaveSelectorDialog()
-                    7 -> showHelpDialog()
+                    2 -> showBackupManagerDialog()
+                    3 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
+                    4 -> terminalView.resetZoom()
+                    5 -> showPadSizeDialog()
+                    6 -> showRepeatSpeedDialog()
+                    7 -> showSaveSelectorDialog()
+                    8 -> showHelpDialog()
                 }
             }
             .setNegativeButton("閉じる", null)
             .show()
+    }
+
+    private data class SaveBackupEntry(
+        val saveName: String,
+        val file: File,
+        val label: String
+    )
+
+    private fun getBackupRootDir(): File? {
+        return extractedLibDir?.let { File(it, "save_backup") }
+    }
+
+    private fun getLastSaveName(): String {
+        val marker = getBackupRootDir()?.let { File(it, ".last_save_name") }
+        if (marker != null && marker.isFile) {
+            val saved = runCatching { marker.readText().trim() }.getOrDefault("")
+            if (saved.isNotEmpty()) {
+                return saved
+            }
+        }
+        return currentPlayerName
+    }
+
+    private fun findLatestAliveBackup(): Pair<String, File>? {
+        val root = getBackupRootDir() ?: return null
+        val preferred = getLastSaveName()
+        val preferredLatest = File(File(root, preferred), "latest.sav")
+        if (preferredLatest.isFile) {
+            return Pair(preferred, preferredLatest)
+        }
+        val fallbackDir = root.listFiles()
+            ?.filter { it.isDirectory && File(it, "latest.sav").isFile }
+            ?.maxByOrNull { File(it, "latest.sav").lastModified() }
+            ?: return null
+        return Pair(fallbackDir.name, File(fallbackDir, "latest.sav"))
+    }
+
+    private fun listAllSaveBackups(): List<SaveBackupEntry> {
+        val root = getBackupRootDir() ?: return emptyList()
+        if (!root.isDirectory) return emptyList()
+        val fmt = SimpleDateFormat("MM/dd HH:mm:ss", Locale.getDefault())
+        val result = mutableListOf<SaveBackupEntry>()
+
+        val charDirs = root.listFiles()?.filter { it.isDirectory } ?: return emptyList()
+        for (dir in charDirs) {
+            val saveName = dir.name
+            val files = dir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".sav") }
+                ?.sortedByDescending { it.lastModified() }
+                ?: continue
+            for (f in files) {
+                val timeStr = fmt.format(Date(f.lastModified()))
+                val detail = if (f.name == "latest.sav") {
+                    "最新生存データ"
+                } else {
+                    val parts = f.name.removeSuffix(".sav").split("_")
+                    if (parts.size >= 4) "${parts[2]} ${parts[3]}" else f.name.removeSuffix(".sav")
+                }
+                result.add(
+                    SaveBackupEntry(
+                        saveName = saveName,
+                        file = f,
+                        label = "[$saveName] $detail ($timeStr)"
+                    )
+                )
+            }
+        }
+        return result.sortedWith(
+            compareByDescending<SaveBackupEntry> { it.file.name == "latest.sav" }
+                .thenByDescending { it.file.lastModified() }
+        )
+    }
+
+    private fun restoreBackupAndRelaunch(saveName: String, backupFile: File) {
+        val libDir = extractedLibDir ?: return
+        val saveDir = File(libDir, "save").apply { mkdirs() }
+        val targetSave = File(saveDir, saveName)
+        try {
+            backupFile.copyTo(targetSave, overwrite = true)
+            currentPlayerName = saveName
+            prefs.edit().putString("player_name", saveName).commit()
+            Toast.makeText(this, "「$saveName」の退避データから復元して再起動します", Toast.LENGTH_SHORT).show()
+            relaunchApp(newGame = false)
+        } catch (e: Exception) {
+            Toast.makeText(this, "復元に失敗しました: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showBackupManagerDialog(fromGameEnd: Boolean = false) {
+        val backups = listAllSaveBackups()
+        if (backups.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("退避セーブ管理")
+                .setMessage(
+                    "まだ退避データがありません。\n\n" +
+                        "階段移動（自動セーブ）や Ctrl+S / Ctrl+X で生存セーブを行うと、自動的に別フォルダへ最大10世代退避されます。"
+                )
+                .setPositiveButton("今すぐセーブ＆退避 (Ctrl+S)") { _, _ ->
+                    if (!fromGameEnd) {
+                        NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
+                    } else {
+                        showPostEndOptionsDialog()
+                    }
+                }
+                .setNegativeButton("閉じる") { _, _ ->
+                    if (fromGameEnd) showPostEndOptionsDialog()
+                }
+                .show()
+            return
+        }
+
+        val labels = backups.map { it.label }.toTypedArray()
+        val builder = AlertDialog.Builder(this)
+            .setTitle("退避セーブから復元（選択して再起動）")
+            .setCancelable(!fromGameEnd)
+            .setItems(labels) { _, which ->
+                val chosen = backups[which]
+                AlertDialog.Builder(this)
+                    .setTitle("この時点から復活しますか？")
+                    .setMessage(
+                        "${chosen.label}\n\n" +
+                            "現在のセーブをこの生存退避データで上書きして再起動します。"
+                    )
+                    .setPositiveButton("復元して再起動") { _, _ ->
+                        restoreBackupAndRelaunch(chosen.saveName, chosen.file)
+                    }
+                    .setNegativeButton("キャンセル") { _, _ ->
+                        if (fromGameEnd) showBackupManagerDialog(fromGameEnd = true)
+                    }
+                    .show()
+            }
+            .setNegativeButton(if (fromGameEnd) "戻る" else "閉じる") { _, _ ->
+                if (fromGameEnd) showPostEndOptionsDialog()
+            }
+
+        if (!fromGameEnd) {
+            builder.setNeutralButton("今すぐ退避 (Ctrl+S)") { _, _ ->
+                NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
+            }
+        }
+        builder.show()
     }
 
     private fun showPadSizeDialog() {
@@ -833,7 +979,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private fun showHelpDialog() {
         val msg = """
             【基本操作】
-            ・左下の8方向パッドはタップで1歩、押しっぱなしで連続移動します（メニューから速度変更可）。
+            ・左下の8方向パッドはタップで1歩、押しっぱなしで連続移動します（メニューから速度・サイズ変更可）。
             ・8方向パッドにはテンキー数字(1〜9)も併記しているため、そのまま数字選択にも使えます。
             ・「123」ボタンで専用の数字テンキー（0〜9・00・*・削除・決定）へワンタップ切替できます。
             ・画面タップで Space（メッセージ送り/決定）、スワイプでも8方向移動できます。
@@ -841,7 +987,10 @@ class MainActivity : Activity(), NativeBridge.Callback {
             ・「走る (.)」を押してから方向を選ぶとダッシュします。
             ・「KB」ボタンでソフトキーボードを開き、日本語の名前入力や任意のキー入力ができます。
             ・戻るボタンは ESC（キャンセル）として動作します。
-            ・ゲームを終えるときは「^X 保存」またはメニューからセーブして終了してください。
+
+            【セーブ自動退避（死亡対策）】
+            ・階段移動（自動セーブ）や Ctrl+S / Ctrl+X のたびに生存セーブが別フォルダへ自動退避されます（最大10世代）。
+            ・死亡してゲームが終わっても「生存データから再開」または「Menu → 退避セーブから復活」で死ぬ前の時点から復活できます。
         """.trimIndent()
 
         AlertDialog.Builder(this)
@@ -879,27 +1028,80 @@ class MainActivity : Activity(), NativeBridge.Callback {
         runOnUiThread {
             stopKeyRepeat()
             if (isFinishing || isDestroyed) return@runOnUiThread
-            val displayMsg = if (message.isBlank() || message == "shutdown") {
+
+            val latestBackup = findLatestAliveBackup()
+            val baseMsg = if (message.isBlank() || message == "shutdown") {
                 "ゲームを終了しました。"
             } else {
                 "ゲームを終了しました:\n$message"
             }
-            AlertDialog.Builder(this)
-                .setTitle("変愚蛮怒")
-                .setMessage(displayMsg)
-                .setCancelable(false)
-                .setPositiveButton("もう一度起動") { _, _ ->
-                    relaunchApp(newGame = false)
-                }
-                .setNeutralButton("新規キャラ") { _, _ ->
-                    relaunchApp(newGame = true)
-                }
-                .setNegativeButton("アプリ終了") { _, _ ->
-                    finish()
-                    Process.killProcess(Process.myPid())
-                }
-                .show()
+
+            if (latestBackup != null) {
+                val (saveName, backupFile) = latestBackup
+                val fmt = SimpleDateFormat("MM/dd HH:mm:ss", Locale.getDefault())
+                val timeStr = fmt.format(Date(backupFile.lastModified()))
+                val msgWithBackup = "$baseMsg\n\n" +
+                    "直前の生存セーブ退避データが残っています:\n" +
+                    "[$saveName] ($timeStr)\n" +
+                    "死亡後でも「生存データから再開」で復活できます。"
+
+                AlertDialog.Builder(this)
+                    .setTitle("変愚蛮怒")
+                    .setMessage(msgWithBackup)
+                    .setCancelable(false)
+                    .setPositiveButton("生存データから再開") { _, _ ->
+                        restoreBackupAndRelaunch(saveName, backupFile)
+                    }
+                    .setNeutralButton("履歴 / 新規") { _, _ ->
+                        showPostEndOptionsDialog()
+                    }
+                    .setNegativeButton("アプリ終了") { _, _ ->
+                        finish()
+                        Process.killProcess(Process.myPid())
+                    }
+                    .show()
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("変愚蛮怒")
+                    .setMessage(baseMsg)
+                    .setCancelable(false)
+                    .setPositiveButton("もう一度起動") { _, _ ->
+                        relaunchApp(newGame = false)
+                    }
+                    .setNeutralButton("新規キャラ") { _, _ ->
+                        relaunchApp(newGame = true)
+                    }
+                    .setNegativeButton("アプリ終了") { _, _ ->
+                        finish()
+                        Process.killProcess(Process.myPid())
+                    }
+                    .show()
+            }
         }
+    }
+
+    private fun showPostEndOptionsDialog() {
+        val options = arrayOf(
+            "退避履歴から選んで復元",
+            "そのまま起動（通常の再起動）",
+            "新規キャラクターで開始",
+            "アプリ終了"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("再開方法を選択")
+            .setCancelable(false)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showBackupManagerDialog(fromGameEnd = true)
+                    1 -> relaunchApp(newGame = false)
+                    2 -> relaunchApp(newGame = true)
+                    3 -> {
+                        finish()
+                        Process.killProcess(Process.myPid())
+                    }
+                }
+            }
+            .show()
     }
 
     @Deprecated("Deprecated in Java")

@@ -386,7 +386,11 @@ const std::vector<GameOption> cheat_info = {
  * 自動セーブオプションテーブル
  */
 const std::vector<GameOption> autosave_info = {
+#ifdef __ANDROID__
+    { &autosave_l, true, 0x01, 0x00, "autosave_l", _("新しい階に入る度に自動セーブする", "Autosave when entering new levels") },
+#else
     { &autosave_l, false, 0x01, 0x00, "autosave_l", _("新しい階に入る度に自動セーブする", "Autosave when entering new levels") },
+#endif
 
     { &autosave_t, false, 0x02, 0x00, "autosave_t", _("一定ターン毎に自動セーブする", "Timed autosave") },
 };

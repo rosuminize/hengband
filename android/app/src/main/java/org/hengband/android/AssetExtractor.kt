@@ -10,7 +10,7 @@ object AssetExtractor {
     private const val VERSION_FILE = ".asset_version"
     private const val CURRENT_ASSET_VERSION = "3.0.2.7-beta-android-2"
 
-    private val PRESERVE_EXISTING_DIRS = setOf("save", "user", "apex", "bone", "data")
+    private val PRESERVE_EXISTING_DIRS = setOf("save", "save_backup", "user", "apex", "bone", "data")
 
     fun ensureLibExtracted(context: Context): File {
         val libDir = File(context.filesDir, "lib")

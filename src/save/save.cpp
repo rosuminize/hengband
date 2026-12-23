@@ -36,6 +36,14 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#ifdef __ANDROID__
+#include "system/floor/floor-info.h"
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fmt/format.h>
+#include <vector>
+#endif
 
 /*!
  * @brief セーブデータの書き込み /
@@ -251,6 +259,98 @@ static bool save_player_aux(PlayerType *player_ptr, const std::filesystem::path 
     return true;
 }
 
+#ifdef __ANDROID__
+namespace {
+
+constexpr size_t MAX_ANDROID_BACKUP_HISTORY = 10;
+
+void backup_android_savefile(const PlayerType *player_ptr, bool is_pre_death_fallback)
+{
+    if (savefile.empty()) {
+        return;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(savefile, ec) || ec) {
+        return;
+    }
+
+    const auto save_name = savefile.filename().string();
+    if (save_name.empty()) {
+        return;
+    }
+
+    const auto backup_root = ANGBAND_DIR / "save_backup";
+    const auto char_backup_dir = backup_root / save_name;
+    std::filesystem::create_directories(char_backup_dir, ec);
+    if (ec) {
+        return;
+    }
+
+    // 直近でセーブしたファイル名を Android UI 向けに記録
+    {
+        std::ofstream marker(backup_root / ".last_save_name", std::ios::trunc);
+        if (marker) {
+            marker << save_name;
+        }
+    }
+
+    const auto latest_path = char_backup_dir / "latest.sav";
+    if (is_pre_death_fallback) {
+        // 生存バックアップがまだ1つも無い場合のみ、死亡データで上書きされる直前のセーブを退避する
+        if (!std::filesystem::exists(latest_path, ec)) {
+            std::filesystem::copy_file(savefile, latest_path, std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        return;
+    }
+
+    // 生存セーブを latest.sav と世代別履歴へ退避
+    std::filesystem::copy_file(savefile, latest_path, std::filesystem::copy_options::overwrite_existing, ec);
+
+    const auto now = std::chrono::system_clock::now();
+    const auto now_time = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+    localtime_r(&now_time, &tm_buf);
+    char time_str[32]{};
+    std::strftime(time_str, sizeof(time_str), "%Y%m%d_%H%M%S", &tm_buf);
+
+    const int lev = (player_ptr != nullptr) ? static_cast<int>(player_ptr->lev) : 1;
+    const int dun_lev = (player_ptr != nullptr && player_ptr->current_floor_ptr != nullptr)
+        ? static_cast<int>(player_ptr->current_floor_ptr->dun_level)
+        : 0;
+    const auto floor_tag = (dun_lev <= 0) ? std::string("Town") : fmt::format("D{}F", dun_lev);
+    const auto history_name = fmt::format("{}_Lv{}_{}.sav", time_str, lev, floor_tag);
+    const auto history_path = char_backup_dir / history_name;
+    std::filesystem::copy_file(savefile, history_path, std::filesystem::copy_options::overwrite_existing, ec);
+
+    // 世代数が上限を超えたら古いものから削除
+    std::vector<std::filesystem::path> history_files;
+    for (const auto &entry : std::filesystem::directory_iterator(char_backup_dir, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        const auto fname = entry.path().filename().string();
+        if (fname == "latest.sav" || !fname.ends_with(".sav")) {
+            continue;
+        }
+        history_files.push_back(entry.path());
+    }
+
+    if (history_files.size() > MAX_ANDROID_BACKUP_HISTORY) {
+        std::sort(history_files.begin(), history_files.end());
+        const size_t remove_count = history_files.size() - MAX_ANDROID_BACKUP_HISTORY;
+        for (size_t i = 0; i < remove_count; ++i) {
+            std::filesystem::remove(history_files[i], ec);
+        }
+    }
+}
+
+} // namespace
+#endif
+
 /*!
  * @brief セーブデータ書き込みのメインルーチン
  * @param player_ptr プレイヤーへの参照ポインタ
@@ -263,6 +363,12 @@ static bool save_player_aux(PlayerType *player_ptr, const std::filesystem::path 
  */
 bool save_player(PlayerType *player_ptr)
 {
+#ifdef __ANDROID__
+    if (player_ptr->is_dead) {
+        backup_android_savefile(player_ptr, true);
+    }
+#endif
+
     std::stringstream ss_new;
     ss_new << savefile.string() << ".new";
     auto savefile_new = ss_new.str();
@@ -285,6 +391,11 @@ bool save_player(PlayerType *player_ptr)
         safe_setuid_drop();
         world.character_loaded = true;
         result = true;
+#ifdef __ANDROID__
+        if (!player_ptr->is_dead) {
+            backup_android_savefile(player_ptr, false);
+        }
+#endif
     }
 
     return result;
