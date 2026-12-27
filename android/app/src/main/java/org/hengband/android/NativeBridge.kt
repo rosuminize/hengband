@@ -19,6 +19,10 @@ object NativeBridge {
     const val KEY_ESC: Int = 0x1B
     const val KEY_SPACE: Int = 0x20
 
+    const val AUTO_STYLE_MELEE: Int = 0
+    const val AUTO_STYLE_SHOOT_OR_MELEE: Int = 1
+    const val AUTO_STYLE_MACRO_OR_MELEE: Int = 2
+
     init {
         System.loadLibrary("hengband_android")
     }
@@ -27,6 +31,7 @@ object NativeBridge {
         fun onFrameUpdated(termIndex: Int)
         fun onGameEnded(message: String)
         fun onGameLog(message: String)
+        fun onAutoModeChanged(enabled: Boolean, reason: String)
     }
 
     @JvmStatic
@@ -50,6 +55,20 @@ object NativeBridge {
 
     @JvmStatic
     external fun nativeRequestShutdown()
+
+    @JvmStatic
+    external fun nativeSetAutoCombat(enabled: Boolean)
+
+    @JvmStatic
+    external fun nativeIsAutoCombatEnabled(): Boolean
+
+    @JvmStatic
+    external fun nativeConfigureAutoCombat(
+        style: Int,
+        hpThresholdPct: Int,
+        delayMs: Int,
+        rangedMacro: String
+    )
 
     @JvmStatic
     external fun nativeGetState(): Int

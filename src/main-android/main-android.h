@@ -21,4 +21,10 @@ enum class GameState : int {
     ENDED = 3,
 };
 
+enum class AutoCombatStyle : int {
+    MELEE_ONLY = 0,
+    SHOOT_OR_MELEE = 1,
+    MACRO_OR_MELEE = 2,
+};
+
 } // namespace hengband_android

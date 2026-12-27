@@ -6,22 +6,43 @@
 #include "main-android/main-android.h"
 #include "core/asking-player.h"
 #include "core/game-play.h"
+#include "game-option/input-options.h"
 #include "game-option/runtime-arguments.h"
+#include "inventory/inventory-slot-types.h"
 #include "io/files-util.h"
+#include "io/input-context.h"
 #include "locale/character-encoding.h"
 #include "locale/multibyte-char.h"
 #include "main/angband-initializer.h"
+#include "monster/monster-timed-effects.h"
+#include "object/object-info.h"
+#include "object/tval-types.h"
+#include "player/digestion-processor.h"
+#include "player/player-status-flags.h"
 #include "player/process-name.h"
+#include "sv-definition/sv-bow-types.h"
 #include "system/angband.h"
+#include "system/enums/terrain/terrain-characteristics.h"
+#include "system/floor/floor-info.h"
+#include "system/gamevalue.h"
+#include "system/grid-type-definition.h"
+#include "system/item/item-entity.h"
+#include "system/monster-entity.h"
 #include "system/player-type-definition.h"
 #include "system/system-variables.h"
+#include "system/terrain/terrain-definition.h"
+#include "target/projection-path-calculator.h"
+#include "target/target.h"
 #include "term/gameterm.h"
 #include "term/term-color-types.h"
 #include "term/z-term.h"
 #include "term/z-util.h"
+#include "timed-effect/timed-effects.h"
 #include "util/angband-files.h"
 #include "util/int-char-converter.h"
 #include "util/string-processor.h"
+#include "view/display-messages.h"
+#include "world/world.h"
 
 #include <android/log.h>
 #include <jni.h>
@@ -31,6 +52,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -38,9 +60,11 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -53,6 +77,12 @@ constexpr const char *LOG_TAG = "HengbandNative";
 
 constexpr int ANDROID_KEY_QUEUE_SIZE = 1024;
 constexpr size_t GAME_THREAD_STACK_SIZE = 8 * 1024 * 1024;
+
+enum class PendingAutoAction : int {
+    NONE = 0,
+    FIRE_AMMO = 1,
+    AIM_TARGET = 2,
+};
 
 struct AndroidQuitException : public std::exception {
     std::string message;
@@ -97,9 +127,26 @@ struct AndroidFrontendState {
     jmethodID on_frame_updated_mid = nullptr;
     jmethodID on_game_ended_mid = nullptr;
     jmethodID on_game_log_mid = nullptr;
+    jmethodID on_auto_mode_changed_mid = nullptr;
 
     std::atomic<int> game_state{ static_cast<int>(hengband_android::GameState::IDLE) };
     std::atomic<bool> shutdown_requested{ false };
+
+    // 自動戦闘モード設定・状態
+    std::atomic<bool> auto_combat_enabled{ false };
+    std::atomic<bool> auto_combat_reset_requested{ false };
+    std::atomic<int> auto_combat_style{ static_cast<int>(hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) };
+    std::atomic<int> auto_combat_hp_pct{ 60 };
+    std::atomic<int> auto_combat_delay_ms{ 100 };
+    std::mutex auto_config_mutex;
+    std::string auto_ranged_macro;
+
+    // ゲームスレッド専用の自動戦闘進行状態
+    PendingAutoAction pending_auto_action = PendingAutoAction::NONE;
+    char pending_ammo_label = '\0';
+    GAME_TURN last_auto_turn = -1;
+    int auto_stall_count = 0;
+    int auto_macro_stall_count = 0;
 
     pthread_t game_thread{};
     bool game_thread_started = false;
@@ -250,6 +297,536 @@ void notify_game_ended(std::string_view message)
     if (attached) {
         g_state.jvm->DetachCurrentThread();
     }
+}
+
+void notify_auto_mode_changed(bool enabled, std::string_view reason)
+{
+    if (g_state.callback_global == nullptr || g_state.on_auto_mode_changed_mid == nullptr) {
+        return;
+    }
+
+    bool attached = false;
+    JNIEnv *env = get_jni_env(attached);
+    if (env == nullptr) {
+        return;
+    }
+
+    const std::string reason_str(reason);
+    jstring jreason = env->NewStringUTF(reason_str.c_str());
+    if (jreason != nullptr) {
+        env->CallVoidMethod(
+            g_state.callback_global,
+            g_state.on_auto_mode_changed_mid,
+            enabled ? JNI_TRUE : JNI_FALSE,
+            jreason);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(jreason);
+    }
+
+    if (attached) {
+        g_state.jvm->DetachCurrentThread();
+    }
+}
+
+void reset_auto_combat_runtime_state()
+{
+    g_state.pending_auto_action = PendingAutoAction::NONE;
+    g_state.pending_ammo_label = '\0';
+    g_state.last_auto_turn = -1;
+    g_state.auto_stall_count = 0;
+    g_state.auto_macro_stall_count = 0;
+}
+
+void stop_auto_combat(std::string_view reason, bool on_game_thread)
+{
+    if (on_game_thread) {
+        reset_auto_combat_runtime_state();
+    }
+    const bool was_enabled = g_state.auto_combat_enabled.exchange(false);
+    g_state.input_cv.notify_all();
+    if (was_enabled) {
+        notify_auto_mode_changed(false, reason);
+    }
+}
+
+char delta_to_dir_char(int dy, int dx)
+{
+    const int sy = (dy > 0) ? 1 : (dy < 0 ? -1 : 0);
+    const int sx = (dx > 0) ? 1 : (dx < 0 ? -1 : 0);
+    if (sy == -1 && sx == -1) return '7';
+    if (sy == -1 && sx == 0) return '8';
+    if (sy == -1 && sx == 1) return '9';
+    if (sy == 0 && sx == -1) return '4';
+    if (sy == 0 && sx == 1) return '6';
+    if (sy == 1 && sx == -1) return '1';
+    if (sy == 1 && sx == 0) return '2';
+    if (sy == 1 && sx == 1) return '3';
+    return '5';
+}
+
+std::string expand_macro_sequence(std::string_view raw)
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char ch = raw[i];
+        if (ch == '\\' && i + 1 < raw.size()) {
+            const char next = raw[++i];
+            switch (next) {
+            case 'e':
+            case 'E':
+                out.push_back(ESCAPE);
+                break;
+            case 'r':
+            case 'n':
+                out.push_back('\r');
+                break;
+            case 's':
+                out.push_back(' ');
+                break;
+            case 't':
+                out.push_back('\t');
+                break;
+            case '\\':
+                out.push_back('\\');
+                break;
+            default:
+                out.push_back(next);
+                break;
+            }
+        } else if (ch == '^' && i + 1 < raw.size()) {
+            const char next = raw[++i];
+            if ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')) {
+                out.push_back(static_cast<char>(KTRL(next)));
+            } else {
+                out.push_back(next);
+            }
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+bool find_auto_shoot_setup(char &out_ammo_label, int &out_bow_range)
+{
+    if (p_ptr == nullptr || p_ptr->tval_ammo == ItemKindType::NONE) {
+        return false;
+    }
+
+    const auto &bow_item = p_ptr->inventory[INVEN_BOW];
+    if (!bow_item || !bow_item->is_valid()) {
+        return false;
+    }
+
+    const auto tval = bow_item->bi_key.tval();
+    const auto sval = bow_item->bi_key.sval();
+    if (tval == ItemKindType::NONE || sval == SV_CRIMSON || sval == SV_HARP) {
+        return false;
+    }
+
+    for (const auto slot : INVEN_PACK_SLOTS) {
+        const auto &item = p_ptr->inventory[slot];
+        if (!item || !item->is_valid()) {
+            continue;
+        }
+        if (item->bi_key.tval() != p_ptr->tval_ammo) {
+            continue;
+        }
+        if (item->inscription && (item->inscription->find("!f") != std::string::npos || item->inscription->find("!*") != std::string::npos)) {
+            continue;
+        }
+
+        int tmul = bow_item->get_arrow_magnification();
+        if (p_ptr->xtra_might) {
+            ++tmul;
+        }
+        int range = 13 + (tmul * 100) / 80;
+        if (bow_item->is_cross_bow()) {
+            range -= 4;
+        }
+        out_bow_range = std::clamp(range, 5, MAX_PLAYER_SIGHT);
+        out_ammo_label = index_to_label(slot);
+        return true;
+    }
+
+    return false;
+}
+
+bool is_auto_passable_tile(const FloorType &floor, const Pos2D &pos)
+{
+    if (!floor.contains(pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return false;
+    }
+
+    const auto &grid = floor.get_grid(pos);
+    if (floor.is_underground() && !(grid.info & (CAVE_KNOWN | CAVE_VIEW | CAVE_MARK))) {
+        return false;
+    }
+
+    // 友好モンスター・ペットがいるマスは踏み込まない
+    if (grid.has_monster()) {
+        const auto &m = floor.m_list[grid.m_idx];
+        if (m.is_valid() && !m.is_hostile()) {
+            return false;
+        }
+    }
+
+    const auto &terrain = grid.get_terrain();
+    if (terrain.flags.has_any_of({ TerrainCharacteristics::WALL, TerrainCharacteristics::CAN_DIG })) {
+        return false;
+    }
+
+    if (terrain.flags.has(TerrainCharacteristics::DOOR) && grid.mimic > 0) {
+        return false;
+    }
+
+    if (terrain.flags.has_not(TerrainCharacteristics::MOVE)) {
+        if (!terrain.flags.has(TerrainCharacteristics::CAN_FLY) || !p_ptr->levitation) {
+            return false;
+        }
+    }
+
+    if (!grid.is_hidden() && terrain.flags.has(TerrainCharacteristics::TRAP)) {
+        return false;
+    }
+
+    if (terrain.flags.has_all_of({ TerrainCharacteristics::WATER, TerrainCharacteristics::DEEP }) && !p_ptr->levitation) {
+        return false;
+    }
+
+    if (terrain.flags.has(TerrainCharacteristics::LAVA) && !p_ptr->levitation && !has_resist_fire(p_ptr)) {
+        return false;
+    }
+
+    return true;
+}
+
+char find_bfs_approach_dir(const FloorType &floor, const Pos2D &p_pos, bool awake_only)
+{
+    constexpr int RADIUS = 24;
+    constexpr int SIZE = RADIUS * 2 + 1;
+    std::array<char, SIZE * SIZE> first_dir{};
+
+    struct Node {
+        int dy;
+        int dx;
+    };
+    std::queue<Node> q;
+
+    const auto to_idx = [](int dy, int dx) -> int {
+        return (dy + RADIUS) * SIZE + (dx + RADIUS);
+    };
+
+    first_dir[to_idx(0, 0)] = '5';
+
+    // 斜め・上下左右の8方向
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    const auto is_goal = [&](const Pos2D &pos) -> bool {
+        if (!floor.contains(pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+            return false;
+        }
+        const auto &grid = floor.get_grid(pos);
+        if (!grid.has_monster()) {
+            return false;
+        }
+        const auto &m = floor.m_list[grid.m_idx];
+        if (!m.is_valid() || !m.ml || !m.is_hostile() || m.is_riding() || m.is_mimicry()) {
+            return false;
+        }
+        if (m.cdis > MAX_PLAYER_SIGHT) {
+            return false;
+        }
+        if (awake_only && m.has_timed_effect(MonsterTimedEffect::SLEEP)) {
+            return false;
+        }
+        return true;
+    };
+
+    for (const auto &d : DIRS) {
+        const int ny = d[0];
+        const int nx = d[1];
+        const Pos2D npos(p_pos.y + ny, p_pos.x + nx);
+        const char dir_ch = delta_to_dir_char(ny, nx);
+        if (is_goal(npos)) {
+            return dir_ch;
+        }
+        if (is_auto_passable_tile(floor, npos)) {
+            first_dir[to_idx(ny, nx)] = dir_ch;
+            q.push({ ny, nx });
+        }
+    }
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const char root_dir = first_dir[to_idx(cur.dy, cur.dx)];
+
+        for (const auto &d : DIRS) {
+            const int ny = cur.dy + d[0];
+            const int nx = cur.dx + d[1];
+            if (ny < -RADIUS || ny > RADIUS || nx < -RADIUS || nx > RADIUS) {
+                continue;
+            }
+            const int nidx = to_idx(ny, nx);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            const Pos2D npos(p_pos.y + ny, p_pos.x + nx);
+            if (is_goal(npos)) {
+                return root_dir;
+            }
+            if (is_auto_passable_tile(floor, npos)) {
+                first_dir[nidx] = root_dir;
+                q.push({ ny, nx });
+            }
+        }
+    }
+
+    return '\0';
+}
+
+std::string step_auto_combat()
+{
+    auto &world = AngbandWorld::get_instance();
+    if (p_ptr == nullptr || p_ptr->is_dead || !world.character_dungeon || p_ptr->current_floor_ptr == nullptr) {
+        stop_auto_combat("ダンジョン内でのみ自動戦闘を使用できます", true);
+        return {};
+    }
+
+    if (world.is_wild_mode()) {
+        stop_auto_combat("広域マップでは自動戦闘を使用できません", true);
+        return {};
+    }
+
+    // HP低下チェックはメッセージ送り(-more-)中も含めて常に最優先で判定する
+    const int hp_pct = std::clamp(g_state.auto_combat_hp_pct.load(), 10, 95);
+    if (p_ptr->mhp > 0 && static_cast<long long>(p_ptr->chp) * 100LL <= static_cast<long long>(p_ptr->mhp) * static_cast<long long>(hp_pct)) {
+        stop_auto_combat("HPが " + std::to_string(hp_pct) + "% 以下になったため自動戦闘を停止しました", true);
+        return {};
+    }
+
+    const auto &ctx = get_input_context();
+
+    // 1. -続く- (-more-) プロンプトは自動で Space 送り
+    if (is_waiting_for_more() || (ctx && ctx->kind == InputKind::MORE)) {
+        return " ";
+    }
+
+    if (!ctx) {
+        stop_auto_combat("入力待ち状態が不明なため自動戦闘を停止しました", true);
+        return {};
+    }
+
+    // 2. 射撃コマンドの矢弾選択ステップ
+    if (ctx->kind == InputKind::ITEM && g_state.pending_auto_action == PendingAutoAction::FIRE_AMMO) {
+        const auto *item_details = std::get_if<ItemInputDetails>(&ctx->details);
+        if (item_details != nullptr && item_details->area == ItemSelectionArea::INVENTORY && g_state.pending_ammo_label != '\0') {
+            const char label = g_state.pending_ammo_label;
+            g_state.pending_ammo_label = '\0';
+            g_state.pending_auto_action = PendingAutoAction::AIM_TARGET;
+            return std::string(1, label);
+        }
+        stop_auto_combat("矢弾の選択画面を処理できないため自動戦闘を停止しました", true);
+        return {};
+    }
+
+    // 3. 射撃コマンドのターゲット方向入力ステップ
+    if (ctx->kind == InputKind::DIRECTION && g_state.pending_auto_action == PendingAutoAction::AIM_TARGET) {
+        g_state.pending_auto_action = PendingAutoAction::NONE;
+        const auto *dir_details = std::get_if<DirectionInputDetails>(&ctx->details);
+        if (dir_details != nullptr && dir_details->has_target) {
+            return "5";
+        }
+        stop_auto_combat("ターゲットを見失ったため自動戦闘を停止しました", true);
+        return {};
+    }
+
+    // 4. 通常コマンド入力以外の確認画面などでは即座に安全停止
+    if (ctx->kind != InputKind::COMMAND) {
+        stop_auto_combat("確認またはメニュー画面のため自動戦闘を停止しました", true);
+        return {};
+    }
+
+    g_state.pending_auto_action = PendingAutoAction::NONE;
+    g_state.pending_ammo_label = '\0';
+
+    if (const auto *cmd_details = std::get_if<CommandInputDetails>(&ctx->details)) {
+        if (cmd_details->shopping || cmd_details->item_list.has_value()) {
+            stop_auto_combat("店・一覧画面のため自動戦闘を停止しました", true);
+            return {};
+        }
+    }
+
+    // 空腹・持ち物満杯の安全停止チェック
+    if (p_ptr->food < PY_FOOD_ALERT) {
+        stop_auto_combat("空腹になったため自動戦闘を停止しました", true);
+        return {};
+    }
+
+    if (p_ptr->inven_cnt >= INVEN_PACK) {
+        stop_auto_combat("持ち物が満杯のため自動戦闘を停止しました", true);
+        return {};
+    }
+
+    // ターンが進まない状態が続いたら無限ループ防止のため停止
+    if (world.game_turn == g_state.last_auto_turn) {
+        ++g_state.auto_stall_count;
+        if (g_state.auto_stall_count >= 6) {
+            stop_auto_combat("行動が進まないため自動戦闘を停止しました", true);
+            return {};
+        }
+    } else {
+        g_state.last_auto_turn = world.game_turn;
+        g_state.auto_stall_count = 0;
+        g_state.auto_macro_stall_count = 0;
+    }
+
+    const auto &floor = *p_ptr->current_floor_ptr;
+    const auto p_pos = p_ptr->get_position();
+
+    struct EnemyCandidate {
+        short m_idx = 0;
+        int dy = 0;
+        int dx = 0;
+        int cheb = 0;
+        int cdis = 0;
+        int hp = 0;
+        bool awake = false;
+        bool proj = false;
+    };
+
+    std::vector<EnemyCandidate> enemies;
+    enemies.reserve(16);
+
+    for (short m_idx = 1; m_idx < floor.m_max; ++m_idx) {
+        const auto &m = floor.m_list[m_idx];
+        if (!m.is_valid() || !m.ml || !m.is_hostile() || m.is_riding() || m.is_mimicry()) {
+            continue;
+        }
+        if (m.cdis > MAX_PLAYER_SIGHT) {
+            continue;
+        }
+        const int dy = m.fy - p_pos.y;
+        const int dx = m.fx - p_pos.x;
+        const int cheb = std::max(std::abs(dy), std::abs(dx));
+        if (cheb <= 0) {
+            continue;
+        }
+        EnemyCandidate cand{};
+        cand.m_idx = m_idx;
+        cand.dy = dy;
+        cand.dx = dx;
+        cand.cheb = cheb;
+        cand.cdis = m.cdis;
+        cand.hp = m.hp;
+        cand.awake = !m.has_timed_effect(MonsterTimedEffect::SLEEP);
+        cand.proj = (cheb == 1) || projectable(floor, p_pos, m.get_position());
+        enemies.push_back(cand);
+    }
+
+    if (enemies.empty()) {
+        stop_auto_combat("周囲に敵がいないため自動戦闘を終了しました", true);
+        return {};
+    }
+
+    const auto style = static_cast<hengband_android::AutoCombatStyle>(g_state.auto_combat_style.load());
+    const bool is_afraid = p_ptr->effects()->fear().is_active();
+
+    // 優先1: 隣接している敵を近接攻撃（起きている敵・HPが少ない敵を優先）
+    const EnemyCandidate *best_adj = nullptr;
+    for (const auto &e : enemies) {
+        if (e.cheb != 1) {
+            continue;
+        }
+        if (best_adj == nullptr
+            || (e.awake && !best_adj->awake)
+            || (e.awake == best_adj->awake && e.hp < best_adj->hp)) {
+            best_adj = &e;
+        }
+    }
+
+    if (best_adj != nullptr && !is_afraid) {
+        return std::string(1, delta_to_dir_char(best_adj->dy, best_adj->dx));
+    }
+
+    // 優先2: 遠距離攻撃（射撃優先 / カスタム遠距離マクロ）
+    if (style == hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) {
+        char ammo_label = '\0';
+        int bow_range = 0;
+        if (find_auto_shoot_setup(ammo_label, bow_range)) {
+            const EnemyCandidate *best_shot = nullptr;
+            for (const auto &e : enemies) {
+                if (!e.proj || e.cdis > bow_range) {
+                    continue;
+                }
+                if (best_shot == nullptr
+                    || (e.awake && !best_shot->awake)
+                    || (e.awake == best_shot->awake && e.cdis < best_shot->cdis)
+                    || (e.awake == best_shot->awake && e.cdis == best_shot->cdis && e.hp < best_shot->hp)) {
+                    best_shot = &e;
+                }
+            }
+            if (best_shot != nullptr) {
+                Target::set_last_target(Target::create_monster_target(p_ptr, best_shot->m_idx));
+                g_state.pending_auto_action = PendingAutoAction::FIRE_AMMO;
+                g_state.pending_ammo_label = ammo_label;
+                return std::string(1, rogue_like_commands ? 't' : 'f');
+            }
+        }
+    } else if (style == hengband_android::AutoCombatStyle::MACRO_OR_MELEE && g_state.auto_macro_stall_count < 2) {
+        std::string raw_macro;
+        {
+            std::lock_guard<std::mutex> lock(g_state.auto_config_mutex);
+            raw_macro = g_state.auto_ranged_macro;
+        }
+        if (!raw_macro.empty()) {
+            const EnemyCandidate *best_proj = nullptr;
+            for (const auto &e : enemies) {
+                if (!e.proj) {
+                    continue;
+                }
+                if (best_proj == nullptr
+                    || (e.awake && !best_proj->awake)
+                    || (e.awake == best_proj->awake && e.cdis < best_proj->cdis)
+                    || (e.awake == best_proj->awake && e.cdis == best_proj->cdis && e.hp < best_proj->hp)) {
+                    best_proj = &e;
+                }
+            }
+            if (best_proj != nullptr) {
+                const auto expanded = expand_macro_sequence(raw_macro);
+                if (!expanded.empty()) {
+                    Target::set_last_target(Target::create_monster_target(p_ptr, best_proj->m_idx));
+                    ++g_state.auto_macro_stall_count;
+                    return expanded;
+                }
+            }
+        }
+    }
+
+    if (best_adj != nullptr && is_afraid) {
+        stop_auto_combat("恐怖状態で近接攻撃できないため自動戦闘を停止しました", true);
+        return {};
+    }
+
+    // 優先3: 最も近い視界内の敵に向かって安全に1歩接近
+    char approach_dir = find_bfs_approach_dir(floor, p_pos, true);
+    if (approach_dir == '\0') {
+        approach_dir = find_bfs_approach_dir(floor, p_pos, false);
+    }
+    if (approach_dir != '\0') {
+        return std::string(1, approach_dir);
+    }
+
+    stop_auto_combat("敵に近づけないため自動戦闘を停止しました", true);
+    return {};
 }
 
 int find_term_index(const term_type *t)
@@ -440,9 +1017,53 @@ errr android_term_xtra(int n, int v)
                 return 0;
             }
 
+            if (g_state.auto_combat_enabled.load()) {
+                const bool immediate_start = g_state.auto_combat_reset_requested.exchange(false);
+                if (immediate_start) {
+                    reset_auto_combat_runtime_state();
+                } else {
+                    int delay_ms = std::clamp(g_state.auto_combat_delay_ms.load(), 20, 1000);
+                    if (g_state.pending_auto_action != PendingAutoAction::NONE || is_waiting_for_more()) {
+                        delay_ms = std::min(delay_ms, 35);
+                    }
+
+                    std::unique_lock<std::mutex> lock(g_state.input_mutex);
+                    g_state.input_cv.wait_for(lock, std::chrono::milliseconds(delay_ms), [] {
+                        if (g_state.shutdown_requested.load() || !g_state.input_queue.empty() || !g_state.auto_combat_enabled.load()) {
+                            return true;
+                        }
+                        for (const auto &req : g_state.resize_requests) {
+                            if (req.pending) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    });
+                }
+
+                if (g_state.shutdown_requested.load()) {
+                    throw AndroidQuitException("shutdown");
+                }
+
+                apply_pending_resizes();
+
+                if (drain_one_key_to_term()) {
+                    return 0;
+                }
+
+                if (g_state.auto_combat_enabled.load()) {
+                    const auto auto_keys = step_auto_combat();
+                    if (!auto_keys.empty()) {
+                        (void)term_keys_append(auto_keys);
+                        return 0;
+                    }
+                }
+                continue;
+            }
+
             std::unique_lock<std::mutex> lock(g_state.input_mutex);
             g_state.input_cv.wait(lock, [] {
-                if (g_state.shutdown_requested.load() || !g_state.input_queue.empty()) {
+                if (g_state.shutdown_requested.load() || !g_state.input_queue.empty() || g_state.auto_combat_enabled.load()) {
                     return true;
                 }
                 for (const auto &req : g_state.resize_requests) {
@@ -596,6 +1217,7 @@ void *game_thread_entry(void *raw_args)
         LOGE("Hengband crashed with unknown exception");
     }
 
+    stop_auto_combat("", true);
     nuke_android_terms();
     g_state.game_state.store(static_cast<int>(hengband_android::GameState::ENDED));
     notify_game_ended(end_message);
@@ -642,6 +1264,7 @@ JNIEXPORT jboolean JNICALL Java_org_hengband_android_NativeBridge_nativeStartGam
         g_state.on_frame_updated_mid = env->GetMethodID(cbClass, "onFrameUpdated", "(I)V");
         g_state.on_game_ended_mid = env->GetMethodID(cbClass, "onGameEnded", "(Ljava/lang/String;)V");
         g_state.on_game_log_mid = env->GetMethodID(cbClass, "onGameLog", "(Ljava/lang/String;)V");
+        g_state.on_auto_mode_changed_mid = env->GetMethodID(cbClass, "onAutoModeChanged", "(ZLjava/lang/String;)V");
         env->DeleteLocalRef(cbClass);
     }
 
@@ -670,6 +1293,8 @@ JNIEXPORT jboolean JNICALL Java_org_hengband_android_NativeBridge_nativeStartGam
             req.pending = false;
         }
     }
+    g_state.auto_combat_enabled.store(false);
+    g_state.auto_combat_reset_requested.store(true);
     g_state.shutdown_requested.store(false);
 
     auto launch_args = std::make_unique<GameLaunchArgs>(GameLaunchArgs{
@@ -702,6 +1327,11 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativePushKey(
         return;
     }
 
+    // 手動キー入力があったら自動戦闘を即座に解除する
+    if (g_state.auto_combat_enabled.exchange(false)) {
+        notify_auto_mode_changed(false, "手動操作により自動戦闘を停止しました");
+    }
+
     {
         std::lock_guard<std::mutex> lock(g_state.input_mutex);
         g_state.input_queue.push_back(static_cast<char>(keyCode & 0xFF));
@@ -726,6 +1356,11 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativePushText(
 
     if (text.empty()) {
         return;
+    }
+
+    // 手動テキスト入力があったら自動戦闘を即座に解除する
+    if (g_state.auto_combat_enabled.exchange(false)) {
+        notify_auto_mode_changed(false, "手動操作により自動戦闘を停止しました");
     }
 
 #ifdef JP
@@ -763,8 +1398,58 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeRequestResiz
 JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeRequestShutdown(
     JNIEnv * /*env*/, jclass /*clazz*/)
 {
+    g_state.auto_combat_enabled.store(false);
     g_state.shutdown_requested.store(true);
     g_state.input_cv.notify_all();
+}
+
+JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoCombat(
+    JNIEnv * /*env*/, jclass /*clazz*/, jboolean jEnabled)
+{
+    const bool enable = (jEnabled == JNI_TRUE);
+    if (!enable) {
+        stop_auto_combat("自動戦闘を停止しました", false);
+        return;
+    }
+
+    const auto state = static_cast<hengband_android::GameState>(g_state.game_state.load());
+    if (state != hengband_android::GameState::RUNNING) {
+        notify_auto_mode_changed(false, "ゲーム開始後に使用できます");
+        return;
+    }
+
+    g_state.auto_combat_reset_requested.store(true);
+    g_state.auto_combat_enabled.store(true);
+    g_state.input_cv.notify_all();
+    notify_auto_mode_changed(true, "");
+}
+
+JNIEXPORT jboolean JNICALL Java_org_hengband_android_NativeBridge_nativeIsAutoCombatEnabled(
+    JNIEnv * /*env*/, jclass /*clazz*/)
+{
+    return g_state.auto_combat_enabled.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeConfigureAutoCombat(
+    JNIEnv *env, jclass /*clazz*/, jint style, jint hpThresholdPct, jint delayMs, jstring jRangedMacro)
+{
+    g_state.auto_combat_style.store(std::clamp(static_cast<int>(style), 0, 2));
+    g_state.auto_combat_hp_pct.store(std::clamp(static_cast<int>(hpThresholdPct), 10, 95));
+    g_state.auto_combat_delay_ms.store(std::clamp(static_cast<int>(delayMs), 20, 1000));
+
+    std::string macro_str;
+    if (jRangedMacro != nullptr) {
+        const char *utf = env->GetStringUTFChars(jRangedMacro, nullptr);
+        if (utf != nullptr) {
+            macro_str = utf;
+            env->ReleaseStringUTFChars(jRangedMacro, utf);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_state.auto_config_mutex);
+        g_state.auto_ranged_macro = std::move(macro_str);
+    }
 }
 
 JNIEXPORT jint JNICALL Java_org_hengband_android_NativeBridge_nativeGetState(

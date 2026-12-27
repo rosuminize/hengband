@@ -40,6 +40,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private lateinit var numpadContainer: LinearLayout
     private lateinit var runToggleButton: Button
     private lateinit var termCycleButton: Button
+    private lateinit var autoToolbarButton: Button
+    private lateinit var autoQuickButton: Button
     private lateinit var padToggleButton: Button
     private lateinit var numpadToggleButton: Button
 
@@ -48,13 +50,19 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var activeRepeatRunnable: Runnable? = null
     private var activeRepeatButton: Button? = null
     private var activeRepeatNormalBgHex: String = "#1D2633"
+    private var autoStatusToast: Toast? = null
 
     private var extractedLibDir: File? = null
     private var runModeActive = false
+    private var autoCombatActive = false
     private var numpadMode = false
     private var padMode = 2 // 2 = full (quick bar + D-pad), 1 = compact (quick bar only), 0 = hidden
     private var padSizeMode = 1 // 0 = small, 1 = normal (large & comfy), 2 = extra large
     private var repeatSpeedMode = 1 // 0 = slow, 1 = normal, 2 = fast
+    private var autoCombatStyle = NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE
+    private var autoCombatHpPct = 60
+    private var autoCombatSpeedMode = 1 // 0 = slow (180ms), 1 = normal (95ms), 2 = fast (45ms)
+    private var autoCombatRangedMacro = ""
     private var currentPlayerName = "PLAYER"
 
     private val prefs by lazy { getSharedPreferences("hengband_prefs", Context.MODE_PRIVATE) }
@@ -67,14 +75,21 @@ class MainActivity : Activity(), NativeBridge.Callback {
         padMode = prefs.getInt("pad_mode", 2)
         padSizeMode = prefs.getInt("pad_size", 1).coerceIn(0, 2)
         repeatSpeedMode = prefs.getInt("repeat_speed", 1).coerceIn(0, 2)
+        autoCombatStyle = prefs.getInt("auto_style", NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE).coerceIn(0, 2)
+        autoCombatHpPct = prefs.getInt("auto_hp_pct", 60).coerceIn(10, 95)
+        autoCombatSpeedMode = prefs.getInt("auto_speed", 1).coerceIn(0, 2)
+        autoCombatRangedMacro = prefs.getString("auto_macro", "") ?: ""
         val startNewGame = prefs.getBoolean("pending_new_game", false)
         if (startNewGame) {
             prefs.edit().putBoolean("pending_new_game", false).apply()
         }
 
+        applyAutoCombatConfig()
+
         setContentView(buildRootView())
         applyPadSize()
         applyPadVisibility()
+        updateAutoCombatButtonStyle()
         extractAssetsAndStart(newGame = startNewGame)
     }
 
@@ -166,7 +181,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             setTextColor(Color.parseColor("#F0C674"))
             textSize = 13.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(2), 0, dp(6), 0)
+            setPadding(dp(2), 0, dp(4), 0)
         }
         bar.addView(title)
 
@@ -176,6 +191,17 @@ class MainActivity : Activity(), NativeBridge.Callback {
             termCycleButton.text = if (next == 0) "Main" else "T$next"
         }
         bar.addView(termCycleButton)
+
+        autoToolbarButton = makeToolbarButton("AUTO") {
+            toggleAutoCombat()
+        }.apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnLongClickListener {
+                showAutoCombatSettingsDialog()
+                true
+            }
+        }
+        bar.addView(autoToolbarButton)
 
         val spacer = View(this)
         bar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
@@ -213,6 +239,32 @@ class MainActivity : Activity(), NativeBridge.Callback {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(3), dp(4), dp(3))
         }
+
+        // 先頭に自動戦闘トグルボタンを配置（長押しで詳細設定）
+        autoQuickButton = makeKeyButton(
+            label = "⚔ 自動戦闘",
+            bgHex = "#24362E",
+            textHex = "#A7F3D0",
+            textSp = 13.5f,
+            onClick = { toggleAutoCombat() }
+        ).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            minWidth = dp(86)
+            setPadding(dp(10), 0, dp(10), 0)
+            setOnLongClickListener {
+                showAutoCombatSettingsDialog()
+                true
+            }
+        }
+        row.addView(
+            autoQuickButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply {
+                setMargins(dp(3), 0, dp(4), 0)
+            }
+        )
 
         val keys: List<Pair<String, () -> Unit>> = listOf(
             "↵Menu" to { NativeBridge.nativePushKey(NativeBridge.KEY_ENTER) },
@@ -617,6 +669,66 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
     }
 
+    private fun getAutoCombatDelayMs(): Int {
+        return when (autoCombatSpeedMode) {
+            0 -> 180 // ゆっくり
+            2 -> 45  // 速い
+            else -> 95 // 標準
+        }
+    }
+
+    private fun applyAutoCombatConfig() {
+        NativeBridge.nativeConfigureAutoCombat(
+            style = autoCombatStyle,
+            hpThresholdPct = autoCombatHpPct,
+            delayMs = getAutoCombatDelayMs(),
+            rangedMacro = autoCombatRangedMacro
+        )
+    }
+
+    private fun toggleAutoCombat() {
+        stopKeyRepeat()
+        val next = !autoCombatActive
+        if (next) {
+            runModeActive = false
+            updateRunButtonStyle()
+            applyAutoCombatConfig()
+        }
+        NativeBridge.nativeSetAutoCombat(next)
+    }
+
+    private fun updateAutoCombatButtonStyle() {
+        if (::autoToolbarButton.isInitialized) {
+            if (autoCombatActive) {
+                autoToolbarButton.text = "AUTO:ON"
+                autoToolbarButton.background = makeRoundedBg("#B45309", "#FBBF24", 6)
+                autoToolbarButton.setTextColor(Color.WHITE)
+            } else {
+                autoToolbarButton.text = "AUTO"
+                autoToolbarButton.background = makeRoundedBg("#21262D", "#30363D", 6)
+                autoToolbarButton.setTextColor(Color.parseColor("#A7F3D0"))
+            }
+        }
+        if (::autoQuickButton.isInitialized) {
+            if (autoCombatActive) {
+                autoQuickButton.text = "⏹ 自動停止"
+                autoQuickButton.background = makeRoundedBg("#B91C1C", "#FCA5A5", 7)
+                autoQuickButton.setTextColor(Color.WHITE)
+            } else {
+                autoQuickButton.text = "⚔ 自動戦闘"
+                autoQuickButton.background = makeRoundedBg("#24362E", "#3D6352", 7)
+                autoQuickButton.setTextColor(Color.parseColor("#A7F3D0"))
+            }
+        }
+    }
+
+    private fun showAutoToast(message: String) {
+        if (message.isBlank()) return
+        autoStatusToast?.cancel()
+        autoStatusToast = Toast.makeText(this, message, Toast.LENGTH_SHORT)
+        autoStatusToast?.show()
+    }
+
     private fun applyPadSize() {
         val screenHeightPx = resources.displayMetrics.heightPixels
         val maxPadPx = (screenHeightPx * 0.48f).toInt().coerceAtLeast(dp(140))
@@ -714,6 +826,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     private fun startNativeGame(libDir: File, playerName: String, newGame: Boolean) {
         val (cols, rows) = terminalView.getCurrentGridSize()
+        applyAutoCombatConfig()
         val ok = NativeBridge.nativeStartGame(
             libPath = libDir.absolutePath,
             playerName = playerName,
@@ -739,7 +852,13 @@ class MainActivity : Activity(), NativeBridge.Callback {
             2 -> "大"
             else -> "標準"
         }
+        val autoStyleLabel = when (autoCombatStyle) {
+            NativeBridge.AUTO_STYLE_MELEE -> "近接"
+            NativeBridge.AUTO_STYLE_MACRO_OR_MELEE -> "マクロ+近接"
+            else -> "射撃+近接"
+        }
         val items = arrayOf(
+            "自動戦闘の設定（$autoStyleLabel / HP${autoCombatHpPct}%停止）",
             "セーブして終了 (Ctrl+X)",
             "今すぐセーブ＆自動退避 (Ctrl+S)",
             "退避セーブから復活 / 履歴管理",
@@ -755,15 +874,16 @@ class MainActivity : Activity(), NativeBridge.Callback {
             .setTitle("変愚蛮怒 メニュー")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
-                    1 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
-                    2 -> showBackupManagerDialog()
-                    3 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
-                    4 -> terminalView.resetZoom()
-                    5 -> showPadSizeDialog()
-                    6 -> showRepeatSpeedDialog()
-                    7 -> showSaveSelectorDialog()
-                    8 -> showHelpDialog()
+                    0 -> showAutoCombatSettingsDialog()
+                    1 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
+                    2 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
+                    3 -> showBackupManagerDialog()
+                    4 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
+                    5 -> terminalView.resetZoom()
+                    6 -> showPadSizeDialog()
+                    7 -> showRepeatSpeedDialog()
+                    8 -> showSaveSelectorDialog()
+                    9 -> showHelpDialog()
                 }
             }
             .setNegativeButton("閉じる", null)
@@ -976,8 +1096,140 @@ class MainActivity : Activity(), NativeBridge.Callback {
             .show()
     }
 
+    private fun showAutoCombatSettingsDialog() {
+        stopKeyRepeat()
+        val styleLabel = when (autoCombatStyle) {
+            NativeBridge.AUTO_STYLE_MELEE -> "近接のみ"
+            NativeBridge.AUTO_STYLE_MACRO_OR_MELEE -> "カスタム遠距離マクロ＋近接"
+            else -> "射撃優先＋近接（おすすめ）"
+        }
+        val speedLabel = when (autoCombatSpeedMode) {
+            0 -> "ゆっくり (180ms)"
+            2 -> "速い (45ms)"
+            else -> "標準 (95ms)"
+        }
+        val macroPreview = if (autoCombatRangedMacro.isBlank()) "未設定" else autoCombatRangedMacro
+        val items = arrayOf(
+            "戦闘スタイル: $styleLabel",
+            "HP 停止ライン: ${autoCombatHpPct}% 以下で自動停止",
+            "自動戦闘スピード: $speedLabel",
+            "遠距離マクロ設定: $macroPreview"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("自動戦闘の設定")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showAutoCombatStyleDialog()
+                    1 -> showAutoCombatHpDialog()
+                    2 -> showAutoCombatSpeedDialog()
+                    3 -> showAutoCombatMacroDialog()
+                }
+            }
+            .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    private fun showAutoCombatStyleDialog() {
+        val choices = arrayOf(
+            "近接のみ（視界内の敵へ接近して殴る）",
+            "射撃優先＋近接（弓と矢弾があれば射撃、隣接時は殴る）",
+            "遠距離マクロ＋近接（設定した魔法/技マクロで攻撃、隣接時は殴る）"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("自動戦闘スタイル")
+            .setSingleChoiceItems(choices, autoCombatStyle) { dialog, which ->
+                autoCombatStyle = which
+                prefs.edit().putInt("auto_style", autoCombatStyle).apply()
+                applyAutoCombatConfig()
+                dialog.dismiss()
+                if (which == NativeBridge.AUTO_STYLE_MACRO_OR_MELEE && autoCombatRangedMacro.isBlank()) {
+                    showAutoCombatMacroDialog()
+                }
+            }
+            .setNegativeButton("戻る") { _, _ -> showAutoCombatSettingsDialog() }
+            .show()
+    }
+
+    private fun showAutoCombatHpDialog() {
+        val values = intArrayOf(40, 50, 60, 70, 80)
+        val labels = arrayOf(
+            "40% 以下で停止（攻め重視）",
+            "50% 以下で停止",
+            "60% 以下で停止（標準・おすすめ）",
+            "70% 以下で停止（慎重）",
+            "80% 以下で停止（安全最優先）"
+        )
+        val currentIdx = values.indexOf(autoCombatHpPct).let { if (it >= 0) it else 2 }
+        AlertDialog.Builder(this)
+            .setTitle("HP 安全停止ライン")
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                autoCombatHpPct = values[which]
+                prefs.edit().putInt("auto_hp_pct", autoCombatHpPct).apply()
+                applyAutoCombatConfig()
+                dialog.dismiss()
+            }
+            .setNegativeButton("戻る") { _, _ -> showAutoCombatSettingsDialog() }
+            .show()
+    }
+
+    private fun showAutoCombatSpeedDialog() {
+        val labels = arrayOf(
+            "ゆっくり (180ms / 状況を確認しやすい)",
+            "標準 (95ms / バランス重視)",
+            "速い (45ms / サクサク殲滅)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("自動戦闘スピード")
+            .setSingleChoiceItems(labels, autoCombatSpeedMode) { dialog, which ->
+                autoCombatSpeedMode = which
+                prefs.edit().putInt("auto_speed", autoCombatSpeedMode).apply()
+                applyAutoCombatConfig()
+                dialog.dismiss()
+            }
+            .setNegativeButton("戻る") { _, _ -> showAutoCombatSettingsDialog() }
+            .show()
+    }
+
+    private fun showAutoCombatMacroDialog() {
+        val input = EditText(this).apply {
+            setText(autoCombatRangedMacro)
+            hint = "例: m1a5 または m1a*t"
+            setSingleLine(true)
+        }
+        val desc = "遠距離の敵に使うキー列を入力してください。\n" +
+            "実行前に最寄りの射線上の敵を自動ターゲットするため、末尾に「5」や「*t」を付けるとそのまま撃てます。\n" +
+            "特殊記法: \\e=ESC, \\r=Enter, \\s=Space, ^X=Ctrl+X\n" +
+            "例: 魔法書1のaを撃つ → m1a5"
+
+        AlertDialog.Builder(this)
+            .setTitle("カスタム遠距離マクロ")
+            .setMessage(desc)
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                autoCombatRangedMacro = input.text.toString().trim()
+                prefs.edit().putString("auto_macro", autoCombatRangedMacro).apply()
+                applyAutoCombatConfig()
+                showAutoToast(
+                    if (autoCombatRangedMacro.isBlank()) "遠距離マクロをクリアしました"
+                    else "遠距離マクロを保存しました: $autoCombatRangedMacro"
+                )
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
     private fun showHelpDialog() {
         val msg = """
+            【自動戦闘モード（AUTO）】
+            ・上部の「AUTO」またはクイックバーの「⚔ 自動戦闘」を押すと、視界内の敵対モンスターを自動で攻撃します（探索は手動）。
+            ・隣接する敵は近接攻撃し、離れた敵は設定に応じて射撃／遠距離マクロ／安全な最短経路で接近します。
+            ・以下の条件で自動的に安全停止します:
+              1. HPが設定ライン（初期値 60%）以下になった時
+              2. 空腹になった時・持ち物が満杯になった時・視界内の敵を全滅させた時
+              3. 確認プロンプト等が出た時・手動でキー／パッドを押した時
+            ・「AUTO」ボタンを長押し、または「Menu → 自動戦闘の設定」から戦闘スタイル・HPライン・速度・遠距離マクロを変更できます。
+
             【基本操作】
             ・左下の8方向パッドはタップで1歩、押しっぱなしで連続移動します（メニューから速度・サイズ変更可）。
             ・8方向パッドにはテンキー数字(1〜9)も併記しているため、そのまま数字選択にも使えます。
@@ -1011,6 +1263,16 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
     }
 
+    override fun onAutoModeChanged(enabled: Boolean, reason: String) {
+        runOnUiThread {
+            autoCombatActive = enabled
+            updateAutoCombatButtonStyle()
+            if (reason.isNotBlank()) {
+                showAutoToast(reason)
+            }
+        }
+    }
+
     private fun relaunchApp(newGame: Boolean) {
         stopKeyRepeat()
         prefs.edit().putBoolean("pending_new_game", newGame).commit()
@@ -1027,6 +1289,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
     override fun onGameEnded(message: String) {
         runOnUiThread {
             stopKeyRepeat()
+            autoCombatActive = false
+            updateAutoCombatButtonStyle()
             if (isFinishing || isDestroyed) return@runOnUiThread
 
             val latestBackup = findLatestAliveBackup()
@@ -1127,6 +1391,9 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     override fun onPause() {
         stopKeyRepeat()
+        if (autoCombatActive) {
+            NativeBridge.nativeSetAutoCombat(false)
+        }
         super.onPause()
     }
 
