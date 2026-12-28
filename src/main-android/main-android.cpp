@@ -144,6 +144,7 @@ struct AndroidFrontendState {
     std::atomic<bool> auto_destroy_good_equip{ true };
     std::atomic<int> auto_destroy_sweep_mode{ 1 }; // 0=none, 1=sweep in dungeon, 2=sweep immediately
     std::atomic<int> auto_multiplier_mode{ static_cast<int>(hengband_android::AutoMultiplierMode::BURST_OR_STOP) };
+    std::atomic<int> auto_task{ static_cast<int>(hengband_android::AutoTask::NORMAL) };
     std::atomic<int> auto_combat_style{ static_cast<int>(hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) };
     std::atomic<int> auto_combat_hp_pct{ 60 };
     std::atomic<int> auto_combat_delay_ms{ 95 };
@@ -157,6 +158,7 @@ struct AndroidFrontendState {
     GAME_TURN last_auto_turn = -1;
     int auto_stall_count = 0;
     int auto_macro_stall_count = 0;
+    int auto_stairs_start_hp = -1;
     GAME_TURN auto_explore_floor_turn = -1;
     std::unordered_map<int, int> auto_door_tries;
     std::unordered_set<int> auto_skipped_doors;
@@ -351,6 +353,7 @@ void reset_auto_combat_runtime_state()
     g_state.last_auto_turn = -1;
     g_state.auto_stall_count = 0;
     g_state.auto_macro_stall_count = 0;
+    g_state.auto_stairs_start_hp = -1;
     g_state.auto_door_tries.clear();
     g_state.auto_skipped_doors.clear();
 }
@@ -360,6 +363,7 @@ void stop_auto_combat(std::string_view reason, bool on_game_thread)
     if (on_game_thread) {
         reset_auto_combat_runtime_state();
     }
+    g_state.auto_task.store(static_cast<int>(hengband_android::AutoTask::NORMAL));
     const bool was_enabled = g_state.auto_combat_enabled.exchange(false);
     g_state.input_cv.notify_all();
     if (was_enabled) {
@@ -790,6 +794,147 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
     return {};
 }
 
+AutoExploreResult find_auto_stairs_step(const FloorType &floor, const Pos2D &p_pos, bool go_up)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    if (h <= 2 || w <= 2 || !floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return {};
+    }
+
+    const auto target_flag = go_up ? TerrainCharacteristics::UP_STAIRS : TerrainCharacteristics::DOWN_STAIRS;
+    const size_t total = static_cast<size_t>(h) * static_cast<size_t>(w);
+    std::vector<char> first_dir(total, '\0');
+    std::vector<int> first_door(total, 0);
+    const auto idx_of = [w](int y, int x) -> size_t {
+        return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    };
+
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    const auto is_target_stairs = [&](const Grid &g) -> bool {
+        if (floor.is_underground() && !(g.info & (CAVE_KNOWN | CAVE_MARK | CAVE_VIEW))) {
+            return false;
+        }
+        return g.has(TerrainCharacteristics::STAIRS) && g.has(target_flag);
+    };
+
+    std::queue<Pos2D> q;
+    first_dir[idx_of(p_pos.y, p_pos.x)] = '5';
+    q.push(p_pos);
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const bool is_origin = (cur == p_pos);
+        const size_t cidx = idx_of(cur.y, cur.x);
+        const char root_dir = first_dir[cidx];
+        const int root_door = first_door[cidx];
+
+        for (const auto &d : DIRS) {
+            const Pos2D npos(cur.y + d[0], cur.x + d[1]);
+            if (!floor.contains(npos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+                continue;
+            }
+
+            const size_t nidx = idx_of(npos.y, npos.x);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            const auto &ngrid = floor.get_grid(npos);
+            const char step_dir = is_origin ? delta_to_dir_char(d[0], d[1]) : root_dir;
+
+            if (is_target_stairs(ngrid)) {
+                if (root_door != 0) {
+                    return { AutoExploreResult::Kind::OPEN_DOOR, step_dir, root_door };
+                }
+                return { AutoExploreResult::Kind::MOVE, step_dir, 0 };
+            }
+
+            if (is_auto_passable_tile(floor, npos)) {
+                first_dir[nidx] = step_dir;
+                first_door[nidx] = root_door;
+                q.push(npos);
+                continue;
+            }
+
+            // 既知の閉じた扉は自動開放して通過するルートも探索する
+            if ((!floor.is_underground() || (ngrid.info & (CAVE_KNOWN | CAVE_MARK | CAVE_VIEW))) && ngrid.is_closed_door(true)) {
+                const int door_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_doors.contains(door_key)) {
+                    first_dir[nidx] = step_dir;
+                    first_door[nidx] = is_origin ? door_key : root_door;
+                    q.push(npos);
+                }
+            }
+        }
+    }
+
+    return {};
+}
+
+std::string step_auto_stairs(const FloorType &floor, const Pos2D &p_pos, bool go_up)
+{
+    const auto target_flag = go_up ? TerrainCharacteristics::UP_STAIRS : TerrainCharacteristics::DOWN_STAIRS;
+    const auto &cur_grid = floor.get_grid(p_pos);
+    if (cur_grid.has(TerrainCharacteristics::STAIRS) && cur_grid.has(target_flag)) {
+        stop_auto_combat(
+            go_up ? "上り階段に到着しました！（< で上れます）" : "下り階段に到着しました！（> で下りられます）",
+            true);
+        return {};
+    }
+
+    const auto &effects = *p_ptr->effects();
+    if (effects.blindness().is_active()) {
+        stop_auto_combat("盲目状態のため階段移動を停止しました", true);
+        return {};
+    }
+    if (effects.confusion().is_active()) {
+        stop_auto_combat("混乱状態のため階段移動を停止しました", true);
+        return {};
+    }
+    if (effects.hallucination().is_active()) {
+        stop_auto_combat("幻覚状態のため階段移動を停止しました", true);
+        return {};
+    }
+
+    if (floor.generated_turn != g_state.auto_explore_floor_turn) {
+        g_state.auto_explore_floor_turn = floor.generated_turn;
+        g_state.auto_door_tries.clear();
+        g_state.auto_skipped_doors.clear();
+    }
+
+    for (int retry = 0; retry < 8; ++retry) {
+        const auto res = find_auto_stairs_step(floor, p_pos, go_up);
+        if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+            return std::string(1, res.dir);
+        }
+        if (res.kind == AutoExploreResult::Kind::OPEN_DOOR && res.dir != '\0') {
+            const int tries = ++g_state.auto_door_tries[res.door_key];
+            if (tries > 4) {
+                g_state.auto_skipped_doors.insert(res.door_key);
+                continue;
+            }
+            if (easy_open) {
+                return std::string(1, res.dir);
+            }
+            g_state.pending_auto_action = PendingAutoAction::OPEN_DOOR_DIR;
+            g_state.pending_open_dir = res.dir;
+            return "o";
+        }
+        break;
+    }
+
+    stop_auto_combat(
+        go_up ? "見つかっている上り階段が見つかりません" : "見つかっている下り階段が見つかりません",
+        true);
+    return {};
+}
+
 std::string step_auto_combat()
 {
     auto &world = AngbandWorld::get_instance();
@@ -803,10 +948,22 @@ std::string step_auto_combat()
         return {};
     }
 
-    // HP低下チェックはメッセージ送り(-more-)中も含めて常に最優先で判定する
+    const auto task = static_cast<hengband_android::AutoTask>(g_state.auto_task.load());
+    const bool is_stairs_task = (task == hengband_android::AutoTask::STAIRS_UP || task == hengband_android::AutoTask::STAIRS_DOWN);
+    if (is_stairs_task && g_state.auto_stairs_start_hp < 0) {
+        g_state.auto_stairs_start_hp = p_ptr->chp;
+    }
+
+    // HP低下チェックはメッセージ送り(-more-)中も含めて常に判定する
+    // （階段移動時は開始時点よりダメージを受けた場合のみ低下判定し、安全な帰還を妨げない）
     const int hp_pct = std::clamp(g_state.auto_combat_hp_pct.load(), 10, 95);
-    if (p_ptr->mhp > 0 && static_cast<long long>(p_ptr->chp) * 100LL <= static_cast<long long>(p_ptr->mhp) * static_cast<long long>(hp_pct)) {
+    const bool hp_low = (p_ptr->mhp > 0 && static_cast<long long>(p_ptr->chp) * 100LL <= static_cast<long long>(p_ptr->mhp) * static_cast<long long>(hp_pct));
+    if (!is_stairs_task && hp_low) {
         stop_auto_combat("HPが " + std::to_string(hp_pct) + "% 以下になったためオートを停止しました", true);
+        return {};
+    }
+    if (is_stairs_task && hp_low && p_ptr->chp < g_state.auto_stairs_start_hp) {
+        stop_auto_combat("ダメージを受けHPが低下したため階段移動を停止しました", true);
         return {};
     }
 
@@ -875,15 +1032,31 @@ std::string step_auto_combat()
         }
     }
 
-    // 空腹・持ち物満杯の安全停止チェック
-    if (p_ptr->food < PY_FOOD_ALERT) {
-        stop_auto_combat("空腹になったためオートを停止しました", true);
-        return {};
-    }
+    const auto &floor = *p_ptr->current_floor_ptr;
+    const auto p_pos = p_ptr->get_position();
 
-    if (p_ptr->inven_cnt >= INVEN_PACK) {
-        stop_auto_combat("持ち物が満杯のためオートを停止しました", true);
-        return {};
+    // 階段移動モードで既に目的の階段上にいる場合は即完了
+    if (is_stairs_task) {
+        const bool go_up = (task == hengband_android::AutoTask::STAIRS_UP);
+        const auto target_flag = go_up ? TerrainCharacteristics::UP_STAIRS : TerrainCharacteristics::DOWN_STAIRS;
+        const auto &cur_grid = floor.get_grid(p_pos);
+        if (cur_grid.has(TerrainCharacteristics::STAIRS) && cur_grid.has(target_flag)) {
+            stop_auto_combat(
+                go_up ? "上り階段に到着しました！（< で上れます）" : "下り階段に到着しました！（> で下りられます）",
+                true);
+            return {};
+        }
+    } else {
+        // 通常オート時は空腹・持ち物満杯で安全停止
+        if (p_ptr->food < PY_FOOD_ALERT) {
+            stop_auto_combat("空腹になったためオートを停止しました", true);
+            return {};
+        }
+
+        if (p_ptr->inven_cnt >= INVEN_PACK) {
+            stop_auto_combat("持ち物が満杯のためオートを停止しました", true);
+            return {};
+        }
     }
 
     // ターンが進まない状態が続いたら無限ループ防止のため停止
@@ -898,9 +1071,6 @@ std::string step_auto_combat()
         g_state.auto_stall_count = 0;
         g_state.auto_macro_stall_count = 0;
     }
-
-    const auto &floor = *p_ptr->current_floor_ptr;
-    const auto p_pos = p_ptr->get_position();
 
     struct EnemyCandidate {
         short m_idx = 0;
@@ -948,6 +1118,11 @@ std::string step_auto_combat()
         enemies.push_back(cand);
     }
 
+    if (is_stairs_task && !enemies.empty() && hp_low) {
+        stop_auto_combat("敵を発見しHPが低いため階段移動を停止しました", true);
+        return {};
+    }
+
     const auto mult_mode = static_cast<hengband_android::AutoMultiplierMode>(g_state.auto_multiplier_mode.load());
     if (mult_mode == hengband_android::AutoMultiplierMode::STOP_ON_SIGHT && visible_multipliers > 0) {
         stop_auto_combat("増殖モンスターを発見したためオートを停止しました", true);
@@ -966,6 +1141,9 @@ std::string step_auto_combat()
     }
 
     if (enemies.empty()) {
+        if (is_stairs_task) {
+            return step_auto_stairs(floor, p_pos, task == hengband_android::AutoTask::STAIRS_UP);
+        }
         if (g_state.auto_explore_enabled.load()) {
             return step_auto_explore(floor, p_pos);
         }
@@ -1674,10 +1852,29 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoComba
         return;
     }
 
+    g_state.auto_task.store(static_cast<int>(hengband_android::AutoTask::NORMAL));
     g_state.auto_combat_reset_requested.store(true);
     g_state.auto_combat_enabled.store(true);
     g_state.input_cv.notify_all();
     notify_auto_mode_changed(true, "");
+}
+
+JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeStartAutoStairs(
+    JNIEnv * /*env*/, jclass /*clazz*/, jboolean jGoUp)
+{
+    const auto state = static_cast<hengband_android::GameState>(g_state.game_state.load());
+    if (state != hengband_android::GameState::RUNNING) {
+        notify_auto_mode_changed(false, "ゲーム開始後に使用できます");
+        return;
+    }
+
+    const bool go_up = (jGoUp == JNI_TRUE);
+    g_state.auto_task.store(static_cast<int>(
+        go_up ? hengband_android::AutoTask::STAIRS_UP : hengband_android::AutoTask::STAIRS_DOWN));
+    g_state.auto_combat_reset_requested.store(true);
+    g_state.auto_combat_enabled.store(true);
+    g_state.input_cv.notify_all();
+    notify_auto_mode_changed(true, go_up ? "上り階段へ移動します" : "下り階段へ移動します");
 }
 
 JNIEXPORT jboolean JNICALL Java_org_hengband_android_NativeBridge_nativeIsAutoCombatEnabled(

@@ -33,6 +33,12 @@ enum class AutoMultiplierMode : int {
     BURST_OR_STOP = 2,
 };
 
+enum class AutoTask : int {
+    NORMAL = 0,
+    STAIRS_UP = 1,
+    STAIRS_DOWN = 2,
+};
+
 bool is_android_auto_destroy_good_equip_enabled();
 bool consume_android_auto_destroy_sweep_request(bool in_dungeon);
 

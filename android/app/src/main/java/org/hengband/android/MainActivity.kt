@@ -288,9 +288,37 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.MATCH_PARENT
             ).apply {
-                setMargins(dp(3), 0, dp(4), 0)
+                setMargins(dp(3), 0, dp(3), 0)
             }
         )
+
+        // 階段まで自動移動（上り・下り）
+        val stairButtons = listOf(
+            "↑上階段" to true,
+            "↓下階段" to false
+        )
+        for ((label, goUp) in stairButtons) {
+            val btn = makeKeyButton(
+                label = label,
+                bgHex = "#1E3246",
+                textHex = "#93C5FD",
+                textSp = 13f,
+                onClick = { startAutoStairs(goUp) }
+            ).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                minWidth = dp(64)
+                setPadding(dp(8), 0, dp(8), 0)
+            }
+            row.addView(
+                btn,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT
+                ).apply {
+                    setMargins(dp(2), 0, dp(3), 0)
+                }
+            )
+        }
 
         val keys: List<Pair<String, () -> Unit>> = listOf(
             "↵Menu" to { NativeBridge.nativePushKey(NativeBridge.KEY_ENTER) },
@@ -729,6 +757,14 @@ class MainActivity : Activity(), NativeBridge.Callback {
         NativeBridge.nativeSetAutoCombat(next)
     }
 
+    private fun startAutoStairs(goUp: Boolean) {
+        stopKeyRepeat()
+        runModeActive = false
+        updateRunButtonStyle()
+        applyAutoCombatConfig()
+        NativeBridge.nativeStartAutoStairs(goUp)
+    }
+
     private fun updateAutoCombatButtonStyle() {
         if (::autoToolbarButton.isInitialized) {
             if (autoCombatActive) {
@@ -887,6 +923,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val autoModeLabel = if (autoExploreEnabled) "探索+戦闘" else "戦闘のみ"
         val items = arrayOf(
             "オート設定（$autoModeLabel / HP${autoCombatHpPct}%停止）",
+            "上り階段まで移動 (<)",
+            "下り階段まで移動 (>)",
             "セーブして終了 (Ctrl+X)",
             "今すぐセーブ＆自動退避 (Ctrl+S)",
             "退避セーブから復活 / 履歴管理",
@@ -903,15 +941,17 @@ class MainActivity : Activity(), NativeBridge.Callback {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> showAutoCombatSettingsDialog()
-                    1 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
-                    2 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
-                    3 -> showBackupManagerDialog()
-                    4 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
-                    5 -> terminalView.resetZoom()
-                    6 -> showPadSizeDialog()
-                    7 -> showRepeatSpeedDialog()
-                    8 -> showSaveSelectorDialog()
-                    9 -> showHelpDialog()
+                    1 -> startAutoStairs(goUp = true)
+                    2 -> startAutoStairs(goUp = false)
+                    3 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
+                    4 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
+                    5 -> showBackupManagerDialog()
+                    6 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
+                    7 -> terminalView.resetZoom()
+                    8 -> showPadSizeDialog()
+                    9 -> showRepeatSpeedDialog()
+                    10 -> showSaveSelectorDialog()
+                    11 -> showHelpDialog()
                 }
             }
             .setNegativeButton("閉じる", null)
@@ -1332,6 +1372,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val msg = """
             【オート探索＆自動戦闘（AUTO）】
             ・上部の「AUTO」またはクイックバーの「⚡ オート探索」を押すと、ダンジョン内の未探索エリアと閉じた扉を自動で探索し、敵を見つけたら自動で戦闘します。
+            ・クイックバーの「↑上階段」「↓下階段」（または Menu）を押すと、発見済みの最寄り上り階段(<)／下り階段(>)まで自動で安全移動します（到着後は手動で < / > を押して移動）。
             ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（階段移動は手動で安全に行えます）。
             ・増殖する敵（シラミ・スライム・カビ等）は標準で最優先で速攻処理し、3体以上になったらジリ貧になる前に自動停止します（設定から発見即停止／スルーにも変更可）。
             ・以下の条件で自動的に安全停止します:

@@ -64,6 +64,9 @@ object NativeBridge {
     external fun nativeSetAutoCombat(enabled: Boolean)
 
     @JvmStatic
+    external fun nativeStartAutoStairs(goUp: Boolean)
+
+    @JvmStatic
     external fun nativeIsAutoCombatEnabled(): Boolean
 
     @JvmStatic
