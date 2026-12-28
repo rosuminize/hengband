@@ -169,6 +169,8 @@ struct AndroidFrontendState {
     std::unordered_set<int> auto_skipped_traps;
     std::unordered_map<int, int> auto_search_tries;
     std::unordered_set<int> auto_searched_spots;
+    std::unordered_map<int, int> auto_rubble_tries;
+    std::unordered_set<int> auto_skipped_rubble;
     std::vector<GAME_TURN> auto_tile_last_seen;
     int auto_seen_h = 0;
     int auto_seen_w = 0;
@@ -373,6 +375,8 @@ void reset_auto_combat_runtime_state()
     g_state.auto_skipped_traps.clear();
     g_state.auto_search_tries.clear();
     g_state.auto_searched_spots.clear();
+    g_state.auto_rubble_tries.clear();
+    g_state.auto_skipped_rubble.clear();
     g_state.auto_tile_last_seen.clear();
     g_state.auto_seen_h = 0;
     g_state.auto_seen_w = 0;
@@ -503,6 +507,40 @@ bool is_multiplier_monster(const MonsterEntity &m)
     return m.get_apparent_monrace().misc_flags.has(MonsterMiscType::MULTIPLY);
 }
 
+bool is_quest_target_monster(const FloorType &floor, const MonsterEntity &m)
+{
+    if (!m.is_valid() || !m.is_hostile() || m.is_riding()) {
+        return false;
+    }
+    const auto qid = floor.get_quest_id();
+    if (qid == QuestId::NONE) {
+        return false;
+    }
+    const auto &quest = QuestList::get_instance().get_quest(qid);
+    if (quest.status != QuestStatusType::TAKEN) {
+        return false;
+    }
+    switch (quest.type) {
+    case QuestKindType::KILL_LEVEL:
+    case QuestKindType::RANDOM:
+        return m.r_idx == quest.r_idx;
+    case QuestKindType::KILL_ALL:
+    case QuestKindType::KILL_NUMBER:
+    case QuestKindType::TOWER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_auto_rubble(const Grid &grid)
+{
+    const auto &t = grid.get_terrain(TerrainKind::MIMIC);
+    return t.flags.has_all_of({ TerrainCharacteristics::CAN_DIG, TerrainCharacteristics::TUNNEL, TerrainCharacteristics::STONE })
+        && t.flags.has_not(TerrainCharacteristics::WALL)
+        && t.flags.has_not(TerrainCharacteristics::PERMANENT);
+}
+
 bool is_auto_passable_tile(const FloorType &floor, const Pos2D &pos)
 {
     if (!floor.contains(pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
@@ -514,11 +552,16 @@ bool is_auto_passable_tile(const FloorType &floor, const Pos2D &pos)
         return false;
     }
 
-    // 他のモンスター（友好・無視中の増殖モンスター等）がいるマスは通過不可とする
+    // 視認している非敵対・無視中のモンスターがいるマスは通過不可とする
+    // （視界外のモンスターや敵対モンスターで1マス通路の探索経路が分断されないようにする）
     if (grid.has_monster()) {
         const auto &m = floor.m_list[grid.m_idx];
-        if (m.is_valid()) {
-            return false;
+        if (m.is_valid() && m.ml) {
+            const auto mult_mode = static_cast<hengband_android::AutoMultiplierMode>(g_state.auto_multiplier_mode.load());
+            const bool ignored_mult = (mult_mode == hengband_android::AutoMultiplierMode::IGNORE_DISTANT && is_multiplier_monster(m));
+            if (!m.is_hostile() || ignored_mult) {
+                return false;
+            }
         }
     }
 
@@ -554,7 +597,8 @@ bool is_auto_passable_tile(const FloorType &floor, const Pos2D &pos)
 
 char find_bfs_approach_dir(
     const FloorType &floor, const Pos2D &p_pos, bool awake_only,
-    bool multiplier_only = false, bool skip_multipliers = false)
+    bool multiplier_only = false, bool skip_multipliers = false,
+    bool quest_target_only = false)
 {
     constexpr int RADIUS = 24;
     constexpr int SIZE = RADIUS * 2 + 1;
@@ -601,6 +645,9 @@ char find_bfs_approach_dir(
             return false;
         }
         if (skip_multipliers && is_mult) {
+            return false;
+        }
+        if (quest_target_only && !is_quest_target_monster(floor, m)) {
             return false;
         }
         return true;
@@ -658,6 +705,7 @@ struct AutoExploreResult {
         OPEN_DOOR,
         DISARM_TRAP,
         SEARCH_HERE,
+        DIG_RUBBLE,
     };
     Kind kind = Kind::NONE;
     char dir = '\0';
@@ -1004,6 +1052,8 @@ void sync_auto_floor_state(const FloorType &floor)
     g_state.auto_skipped_traps.clear();
     g_state.auto_search_tries.clear();
     g_state.auto_searched_spots.clear();
+    g_state.auto_rubble_tries.clear();
+    g_state.auto_skipped_rubble.clear();
     g_state.auto_tile_last_seen.clear();
     g_state.auto_seen_h = 0;
     g_state.auto_seen_w = 0;
@@ -1023,6 +1073,250 @@ bool is_combat_quest_active_on_floor(const FloorType &floor)
         return false;
     }
     return quest.type != QuestKindType::FIND_EXIT;
+}
+
+bool is_kill_quest_active_on_floor(const FloorType &floor)
+{
+    const auto qid = floor.get_quest_id();
+    if (qid == QuestId::NONE) {
+        return false;
+    }
+    const auto &quest = QuestList::get_instance().get_quest(qid);
+    if (quest.status != QuestStatusType::TAKEN) {
+        return false;
+    }
+    return quest.type == QuestKindType::KILL_LEVEL
+        || quest.type == QuestKindType::RANDOM
+        || quest.type == QuestKindType::KILL_ALL
+        || quest.type == QuestKindType::KILL_NUMBER
+        || quest.type == QuestKindType::TOWER;
+}
+
+struct QuestTargetCounts {
+    int alive_on_floor = 0;
+    int remaining_kills = 0;
+};
+
+QuestTargetCounts get_active_quest_target_counts(const FloorType &floor)
+{
+    QuestTargetCounts out{};
+    const auto qid = floor.get_quest_id();
+    if (qid == QuestId::NONE) {
+        return out;
+    }
+    const auto &quest = QuestList::get_instance().get_quest(qid);
+    if (quest.status != QuestStatusType::TAKEN) {
+        return out;
+    }
+
+    for (short m_idx = 1; m_idx < floor.m_max; ++m_idx) {
+        if (is_quest_target_monster(floor, floor.m_list[m_idx])) {
+            ++out.alive_on_floor;
+        }
+    }
+
+    switch (quest.type) {
+    case QuestKindType::KILL_LEVEL:
+    case QuestKindType::RANDOM:
+        out.remaining_kills = std::max(1, quest.max_num - quest.cur_num);
+        break;
+    case QuestKindType::KILL_NUMBER:
+        out.remaining_kills = std::max(1, quest.num_mon - quest.cur_num);
+        break;
+    case QuestKindType::KILL_ALL:
+    case QuestKindType::TOWER:
+        out.remaining_kills = out.alive_on_floor;
+        break;
+    default:
+        break;
+    }
+
+    return out;
+}
+
+bool is_auto_homing_floor(const FloorType &floor, const Pos2D &pos, bool is_origin)
+{
+    if (!floor.contains(pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return false;
+    }
+
+    const auto &grid = floor.get_grid(pos);
+    // 隣接マスが未照明・未記憶なら暗闇での盲目移動を避ける
+    if (is_origin && floor.is_underground() && !(grid.info & (CAVE_KNOWN | CAVE_VIEW | CAVE_MARK))) {
+        return false;
+    }
+
+    if (grid.has_monster()) {
+        const auto &m = floor.m_list[grid.m_idx];
+        if (m.is_valid() && m.ml) {
+            const auto mult_mode = static_cast<hengband_android::AutoMultiplierMode>(g_state.auto_multiplier_mode.load());
+            const bool ignored_mult = (mult_mode == hengband_android::AutoMultiplierMode::IGNORE_DISTANT && is_multiplier_monster(m));
+            if (!m.is_hostile() || ignored_mult) {
+                return false;
+            }
+        }
+    }
+
+    if (grid.is_hidden_door() || grid.is_closed_door(true)) {
+        return false;
+    }
+
+    const auto &terrain = grid.get_terrain();
+    if (terrain.flags.has_any_of({ TerrainCharacteristics::WALL, TerrainCharacteristics::CAN_DIG })) {
+        return false;
+    }
+
+    if (terrain.flags.has_not(TerrainCharacteristics::MOVE)) {
+        if (!terrain.flags.has(TerrainCharacteristics::CAN_FLY) || !p_ptr->levitation) {
+            return false;
+        }
+    }
+
+    if (!grid.is_hidden() && terrain.flags.has(TerrainCharacteristics::TRAP)) {
+        return false;
+    }
+
+    if (terrain.flags.has_all_of({ TerrainCharacteristics::WATER, TerrainCharacteristics::DEEP }) && !p_ptr->levitation) {
+        return false;
+    }
+
+    if (terrain.flags.has(TerrainCharacteristics::LAVA) && !p_ptr->levitation && !has_resist_fire(p_ptr)) {
+        return false;
+    }
+
+    return true;
+}
+
+// アクティブな討伐クエストの対象モンスター（ワーグ／ランダムクエストボス／殲滅対象等）へ最短経路で積極的に向かう
+// allow_obstacles=false: 通常床と閉じた扉のみ / allow_obstacles=true: 罠解除・隠し扉探索・瓦礫掘削も経路に含める
+AutoExploreResult find_auto_quest_target_step(const FloorType &floor, const Pos2D &p_pos, bool allow_obstacles)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    if (h <= 2 || w <= 2 || !floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return {};
+    }
+
+    const auto mult_mode = static_cast<hengband_android::AutoMultiplierMode>(g_state.auto_multiplier_mode.load());
+    const bool skip_distant_mult = (mult_mode == hengband_android::AutoMultiplierMode::IGNORE_DISTANT);
+
+    const size_t total = static_cast<size_t>(h) * static_cast<size_t>(w);
+    std::vector<char> first_dir(total, '\0');
+    std::vector<AutoExploreResult::Kind> first_kind(total, AutoExploreResult::Kind::NONE);
+    std::vector<int> first_key(total, 0);
+    const auto idx_of = [w](int y, int x) -> size_t {
+        return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    };
+
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    std::queue<Pos2D> q;
+    const size_t origin_idx = idx_of(p_pos.y, p_pos.x);
+    first_dir[origin_idx] = '5';
+    first_kind[origin_idx] = AutoExploreResult::Kind::MOVE;
+    q.push(p_pos);
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const bool is_origin = (cur == p_pos);
+        const size_t cidx = idx_of(cur.y, cur.x);
+        const char root_dir = first_dir[cidx];
+        const auto root_kind = first_kind[cidx];
+        const int root_key = first_key[cidx];
+
+        for (const auto &d : DIRS) {
+            const Pos2D npos(cur.y + d[0], cur.x + d[1]);
+            if (!floor.contains(npos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+                continue;
+            }
+
+            const size_t nidx = idx_of(npos.y, npos.x);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            const auto &ngrid = floor.get_grid(npos);
+            const char step_dir = is_origin ? delta_to_dir_char(d[0], d[1]) : root_dir;
+
+            if (ngrid.has_monster()) {
+                const auto &m = floor.m_list[ngrid.m_idx];
+                if (is_quest_target_monster(floor, m)) {
+                    if (!skip_distant_mult || !is_multiplier_monster(m)) {
+                        if (is_origin) {
+                            return { AutoExploreResult::Kind::MOVE, step_dir, 0 };
+                        }
+                        return { root_kind, step_dir, root_key };
+                    }
+                }
+            }
+
+            if (is_auto_homing_floor(floor, npos, is_origin)) {
+                first_dir[nidx] = step_dir;
+                first_kind[nidx] = is_origin ? AutoExploreResult::Kind::MOVE : root_kind;
+                first_key[nidx] = is_origin ? 0 : root_key;
+                q.push(npos);
+                continue;
+            }
+
+            // 閉じた扉は自動開放・体当たりで突破
+            if (ngrid.is_closed_door(true)) {
+                const int door_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_doors.contains(door_key)) {
+                    first_dir[nidx] = step_dir;
+                    first_kind[nidx] = is_origin ? AutoExploreResult::Kind::OPEN_DOOR : root_kind;
+                    first_key[nidx] = is_origin ? door_key : root_key;
+                    q.push(npos);
+                }
+                continue;
+            }
+
+            if (!allow_obstacles) {
+                continue;
+            }
+
+            // 障害物突破ルート1: 見えている解除可能な罠
+            if (!ngrid.is_hidden() && ngrid.has(TerrainCharacteristics::TRAP) && ngrid.has(TerrainCharacteristics::DISARM)) {
+                const int trap_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_traps.contains(trap_key)) {
+                    first_dir[nidx] = step_dir;
+                    first_kind[nidx] = is_origin ? AutoExploreResult::Kind::DISARM_TRAP : root_kind;
+                    first_key[nidx] = is_origin ? trap_key : root_key;
+                    q.push(npos);
+                }
+                continue;
+            }
+
+            // 障害物突破ルート2: 隠し扉（隣接時に s で発見して開ける）
+            if (ngrid.is_hidden_door()) {
+                const int spot_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_searched_spots.contains(spot_key)) {
+                    first_dir[nidx] = step_dir;
+                    first_kind[nidx] = is_origin ? AutoExploreResult::Kind::SEARCH_HERE : root_kind;
+                    first_key[nidx] = is_origin ? spot_key : root_key;
+                    q.push(npos);
+                }
+                continue;
+            }
+
+            // 障害物突破ルート3: 瓦礫（隣接時に掘削して通る）
+            if (is_auto_rubble(ngrid)) {
+                const int rubble_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_rubble.contains(rubble_key)) {
+                    first_dir[nidx] = step_dir;
+                    first_kind[nidx] = is_origin ? AutoExploreResult::Kind::DIG_RUBBLE : root_kind;
+                    first_key[nidx] = is_origin ? rubble_key : root_key;
+                    q.push(npos);
+                }
+                continue;
+            }
+        }
+    }
+
+    return {};
 }
 
 void update_auto_seen_tiles(const FloorType &floor, const Pos2D &p_pos, GAME_TURN now)
@@ -1287,6 +1581,59 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
 
     sync_auto_floor_state(floor);
 
+    const bool is_special_floor = floor.is_special();
+    const bool has_active_quest = is_combat_quest_active_on_floor(floor);
+    const bool has_kill_quest = is_kill_quest_active_on_floor(floor);
+
+    // フェーズ0（討伐クエスト階）: 階段出現・達成対象のモンスター（ワーグ／ボス／殲滅対象等）へ積極的に一直線に向かう
+    if (has_kill_quest) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool allow_obstacles = (pass == 1);
+            for (int retry = 0; retry < 8; ++retry) {
+                const auto res = find_auto_quest_target_step(floor, p_pos, allow_obstacles);
+                if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+                    return std::string(1, res.dir);
+                }
+                if (res.kind == AutoExploreResult::Kind::OPEN_DOOR && res.dir != '\0') {
+                    std::string keys;
+                    if (try_open_or_bash_door(floor, res.door_key, res.dir, keys)) {
+                        return keys;
+                    }
+                    continue;
+                }
+                if (res.kind == AutoExploreResult::Kind::DISARM_TRAP && res.dir != '\0') {
+                    const int tries = ++g_state.auto_trap_tries[res.door_key];
+                    if (tries > 8) {
+                        g_state.auto_skipped_traps.insert(res.door_key);
+                        continue;
+                    }
+                    g_state.pending_auto_action = PendingAutoAction::OPEN_DOOR_DIR;
+                    g_state.pending_open_dir = res.dir;
+                    return "D";
+                }
+                if (res.kind == AutoExploreResult::Kind::SEARCH_HERE) {
+                    const int tries = ++g_state.auto_search_tries[res.door_key];
+                    if (tries > 12) {
+                        g_state.auto_searched_spots.insert(res.door_key);
+                        continue;
+                    }
+                    return "s";
+                }
+                if (res.kind == AutoExploreResult::Kind::DIG_RUBBLE && res.dir != '\0') {
+                    const int tries = ++g_state.auto_rubble_tries[res.door_key];
+                    if (tries > 16) {
+                        g_state.auto_skipped_rubble.insert(res.door_key);
+                        continue;
+                    }
+                    g_state.pending_auto_action = PendingAutoAction::OPEN_DOOR_DIR;
+                    g_state.pending_open_dir = res.dir;
+                    return rogue_like_commands ? std::string(1, static_cast<char>(KTRL('t'))) : std::string("T");
+                }
+                break;
+            }
+        }
+    }
+
     // フェーズ1: 通常の未探索フロンティア＆閉じた扉（開錠失敗・ジャム扉は体当たりで突破）
     for (int retry = 0; retry < 8; ++retry) {
         const auto res = find_auto_explore_step(floor, p_pos);
@@ -1326,14 +1673,26 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
         break;
     }
 
-    const bool is_special_floor = floor.is_special();
-    const bool has_active_quest = is_combat_quest_active_on_floor(floor);
     const bool is_deepest_floor = floor.is_underground() && !is_special_floor && (floor.dun_level >= floor.get_dungeon_definition().maxdepth);
     const bool down_stairs_expected = !is_special_floor && !has_active_quest && !is_deepest_floor;
 
-    // フェーズ3（アクティブなクエスト階）: クエスト達成まで残存敵・未開放扉・行き止まり・未視認エリアを巡回探索
+    // 討伐クエスト階でフェーズ0でも到達できる対象がなかった場合、状況を明確に案内して停止
+    if (has_kill_quest) {
+        const auto counts = get_active_quest_target_counts(floor);
+        if (counts.alive_on_floor > 0) {
+            stop_auto_combat(
+                "クエスト対象(残り" + std::to_string(counts.remaining_kills) + "体)へ到達不可（壁・水・封印部屋等を確認）",
+                true);
+        } else {
+            stop_auto_combat(
+                "フロア内にクエスト対象がいません（残り" + std::to_string(counts.remaining_kills) + "体：再入場等で補充）",
+                true);
+        }
+        return {};
+    }
+
+    // フェーズ3（その他アクティブなクエスト階：アーティファクト探索等）
     if (has_active_quest) {
-        // 3a: テレパシー／感知等で遠方に居場所が分かっている敵がいれば一直線へ向かう
         for (int retry = 0; retry < 8; ++retry) {
             const auto res = find_auto_detected_enemy_step(floor, p_pos);
             if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
@@ -1349,7 +1708,6 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
             break;
         }
 
-        // 3b: 周囲が既知でもまだ閉じたままの扉をすべて開ける
         for (int retry = 0; retry < 8; ++retry) {
             const auto res = find_auto_any_closed_door_step(floor, p_pos);
             if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
@@ -1365,7 +1723,6 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
             break;
         }
 
-        // 3c: 行き止まり通路の隠し扉を探索 (s)
         for (int retry = 0; retry < 6; ++retry) {
             const auto res = find_auto_dead_end_search_step(floor, p_pos);
             if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
@@ -1382,7 +1739,6 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
             break;
         }
 
-        // 3d: 既知フロア内を最大2周巡回して、移動・テレポートしたクエスト敵やボスを捜索
         if (g_state.auto_patrol_epoch < 0) {
             g_state.auto_patrol_epoch = now;
         }
@@ -1400,7 +1756,7 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
             }
         }
 
-        stop_auto_combat("クエスト敵が見つかりません（隠し扉(s)や瓦礫を確認）", true);
+        stop_auto_combat("クエスト目標が見つかりません（隠し扉(s)や瓦礫を確認）", true);
         return {};
     }
 
@@ -1730,11 +2086,13 @@ std::string step_auto_combat()
         bool awake = false;
         bool proj = false;
         bool multiplier = false;
+        bool quest_target = false;
     };
 
     std::vector<EnemyCandidate> enemies;
     enemies.reserve(16);
     int visible_multipliers = 0;
+    int visible_quest_targets = 0;
 
     for (short m_idx = 1; m_idx < floor.m_max; ++m_idx) {
         const auto &m = floor.m_list[m_idx];
@@ -1760,8 +2118,12 @@ std::string step_auto_combat()
         cand.awake = !m.has_timed_effect(MonsterTimedEffect::SLEEP);
         cand.proj = (cheb == 1) || projectable(floor, p_pos, m.get_position());
         cand.multiplier = is_multiplier_monster(m);
+        cand.quest_target = is_quest_target_monster(floor, m);
         if (cand.multiplier) {
             ++visible_multipliers;
+        }
+        if (cand.quest_target) {
+            ++visible_quest_targets;
         }
         enemies.push_back(cand);
     }
@@ -1817,7 +2179,7 @@ std::string step_auto_combat()
     const bool is_afraid = p_ptr->effects()->fear().is_active();
     const bool prefer_mult = (mult_mode == hengband_android::AutoMultiplierMode::BURST_OR_STOP);
 
-    // 優先1: 隣接している敵を近接攻撃（増殖モンスター最優先・起きている敵・HPが少ない敵を優先）
+    // 優先1: 隣接している敵を近接攻撃（増殖モンスター＞クエスト討伐対象＞起きている敵＞HPが少ない敵）
     const EnemyCandidate *best_adj = nullptr;
     for (const auto &e : enemies) {
         if (e.cheb != 1) {
@@ -1826,9 +2188,10 @@ std::string step_auto_combat()
         const bool e_mp = prefer_mult && e.multiplier;
         const bool b_mp = (best_adj != nullptr) && prefer_mult && best_adj->multiplier;
         if (best_adj == nullptr
-            || (e_mp && !b_mp)
-            || (e_mp == b_mp && e.awake && !best_adj->awake)
-            || (e_mp == b_mp && e.awake == best_adj->awake && e.hp < best_adj->hp)) {
+            || (e_mp != b_mp ? e_mp
+                : (e.quest_target != best_adj->quest_target ? e.quest_target
+                    : (e.awake != best_adj->awake ? e.awake
+                        : (e.hp < best_adj->hp))))) {
             best_adj = &e;
         }
     }
@@ -1837,7 +2200,7 @@ std::string step_auto_combat()
         return std::string(1, delta_to_dir_char(best_adj->dy, best_adj->dx));
     }
 
-    // 優先2: 遠距離攻撃（射撃優先 / カスタム遠距離マクロ。増殖モンスターを最優先で狙う）
+    // 優先2: 遠距離攻撃（射撃優先 / カスタム遠距離マクロ。増殖モンスター＞クエスト討伐対象を優先）
     if (style == hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) {
         char ammo_label = '\0';
         int bow_range = 0;
@@ -1850,10 +2213,11 @@ std::string step_auto_combat()
                 const bool e_mp = prefer_mult && e.multiplier;
                 const bool b_mp = (best_shot != nullptr) && prefer_mult && best_shot->multiplier;
                 if (best_shot == nullptr
-                    || (e_mp && !b_mp)
-                    || (e_mp == b_mp && e.awake && !best_shot->awake)
-                    || (e_mp == b_mp && e.awake == best_shot->awake && e.cdis < best_shot->cdis)
-                    || (e_mp == b_mp && e.awake == best_shot->awake && e.cdis == best_shot->cdis && e.hp < best_shot->hp)) {
+                    || (e_mp != b_mp ? e_mp
+                        : (e.quest_target != best_shot->quest_target ? e.quest_target
+                            : (e.awake != best_shot->awake ? e.awake
+                                : (e.cdis != best_shot->cdis ? (e.cdis < best_shot->cdis)
+                                    : (e.hp < best_shot->hp)))))) {
                     best_shot = &e;
                 }
             }
@@ -1879,10 +2243,11 @@ std::string step_auto_combat()
                 const bool e_mp = prefer_mult && e.multiplier;
                 const bool b_mp = (best_proj != nullptr) && prefer_mult && best_proj->multiplier;
                 if (best_proj == nullptr
-                    || (e_mp && !b_mp)
-                    || (e_mp == b_mp && e.awake && !best_proj->awake)
-                    || (e_mp == b_mp && e.awake == best_proj->awake && e.cdis < best_proj->cdis)
-                    || (e_mp == b_mp && e.awake == best_proj->awake && e.cdis == best_proj->cdis && e.hp < best_proj->hp)) {
+                    || (e_mp != b_mp ? e_mp
+                        : (e.quest_target != best_proj->quest_target ? e.quest_target
+                            : (e.awake != best_proj->awake ? e.awake
+                                : (e.cdis != best_proj->cdis ? (e.cdis < best_proj->cdis)
+                                    : (e.hp < best_proj->hp)))))) {
                     best_proj = &e;
                 }
             }
@@ -1902,23 +2267,34 @@ std::string step_auto_combat()
         return {};
     }
 
-    // 優先3: 最も近い視界内の敵に向かって安全に1歩接近（速攻モード時は増殖モンスターへ最優先接近）
+    // 優先3: 最も近い視界内の敵に向かって安全に1歩接近（増殖モンスター＞クエスト討伐対象＞その他の敵）
     char approach_dir = '\0';
+    const bool skip_mult = (mult_mode == hengband_android::AutoMultiplierMode::IGNORE_DISTANT);
     if (prefer_mult && visible_multipliers > 0) {
-        approach_dir = find_bfs_approach_dir(floor, p_pos, true, true, false);
+        approach_dir = find_bfs_approach_dir(floor, p_pos, true, true, false, false);
         if (approach_dir == '\0') {
-            approach_dir = find_bfs_approach_dir(floor, p_pos, false, true, false);
+            approach_dir = find_bfs_approach_dir(floor, p_pos, false, true, false, false);
+        }
+    }
+    if (approach_dir == '\0' && visible_quest_targets > 0) {
+        approach_dir = find_bfs_approach_dir(floor, p_pos, true, false, skip_mult, true);
+        if (approach_dir == '\0') {
+            approach_dir = find_bfs_approach_dir(floor, p_pos, false, false, skip_mult, true);
         }
     }
     if (approach_dir == '\0') {
-        const bool skip_mult = (mult_mode == hengband_android::AutoMultiplierMode::IGNORE_DISTANT);
-        approach_dir = find_bfs_approach_dir(floor, p_pos, true, false, skip_mult);
+        approach_dir = find_bfs_approach_dir(floor, p_pos, true, false, skip_mult, false);
         if (approach_dir == '\0') {
-            approach_dir = find_bfs_approach_dir(floor, p_pos, false, false, skip_mult);
+            approach_dir = find_bfs_approach_dir(floor, p_pos, false, false, skip_mult, false);
         }
     }
     if (approach_dir != '\0') {
         return std::string(1, approach_dir);
+    }
+
+    // 視界内の敵が閉じた扉・壁・水等の向こうで直接近づけない場合、探索側で扉開放や別ターゲット討伐を継続する
+    if (!is_stairs_task && g_state.auto_explore_enabled.load()) {
+        return step_auto_explore(floor, p_pos, world.game_turn);
     }
 
     stop_auto_combat("敵に近づけないためオートを停止しました", true);
