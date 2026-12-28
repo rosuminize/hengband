@@ -64,6 +64,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -82,6 +84,7 @@ enum class PendingAutoAction : int {
     NONE = 0,
     FIRE_AMMO = 1,
     AIM_TARGET = 2,
+    OPEN_DOOR_DIR = 3,
 };
 
 struct AndroidQuitException : public std::exception {
@@ -132,21 +135,26 @@ struct AndroidFrontendState {
     std::atomic<int> game_state{ static_cast<int>(hengband_android::GameState::IDLE) };
     std::atomic<bool> shutdown_requested{ false };
 
-    // 自動戦闘モード設定・状態
+    // 自動探索・自動戦闘モード設定・状態
     std::atomic<bool> auto_combat_enabled{ false };
     std::atomic<bool> auto_combat_reset_requested{ false };
+    std::atomic<bool> auto_explore_enabled{ true };
     std::atomic<int> auto_combat_style{ static_cast<int>(hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) };
     std::atomic<int> auto_combat_hp_pct{ 60 };
-    std::atomic<int> auto_combat_delay_ms{ 100 };
+    std::atomic<int> auto_combat_delay_ms{ 95 };
     std::mutex auto_config_mutex;
     std::string auto_ranged_macro;
 
-    // ゲームスレッド専用の自動戦闘進行状態
+    // ゲームスレッド専用のオート進行状態
     PendingAutoAction pending_auto_action = PendingAutoAction::NONE;
     char pending_ammo_label = '\0';
+    char pending_open_dir = '\0';
     GAME_TURN last_auto_turn = -1;
     int auto_stall_count = 0;
     int auto_macro_stall_count = 0;
+    GAME_TURN auto_explore_floor_turn = -1;
+    std::unordered_map<int, int> auto_door_tries;
+    std::unordered_set<int> auto_skipped_doors;
 
     pthread_t game_thread{};
     bool game_thread_started = false;
@@ -334,9 +342,12 @@ void reset_auto_combat_runtime_state()
 {
     g_state.pending_auto_action = PendingAutoAction::NONE;
     g_state.pending_ammo_label = '\0';
+    g_state.pending_open_dir = '\0';
     g_state.last_auto_turn = -1;
     g_state.auto_stall_count = 0;
     g_state.auto_macro_stall_count = 0;
+    g_state.auto_door_tries.clear();
+    g_state.auto_skipped_doors.clear();
 }
 
 void stop_auto_combat(std::string_view reason, bool on_game_thread)
@@ -593,23 +604,190 @@ char find_bfs_approach_dir(const FloorType &floor, const Pos2D &p_pos, bool awak
     return '\0';
 }
 
+struct AutoExploreResult {
+    enum class Kind {
+        NONE,
+        DARK_BLOCKED,
+        MOVE,
+        OPEN_DOOR,
+    };
+    Kind kind = Kind::NONE;
+    char dir = '\0';
+    int door_key = 0;
+};
+
+bool has_unexplored_neighbor(const FloorType &floor, const Pos2D &pos)
+{
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+    for (const auto &d : DIRS) {
+        const Pos2D adj(pos.y + d[0], pos.x + d[1]);
+        if (!floor.contains(adj, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+            continue;
+        }
+        if (!(floor.get_grid(adj).info & CAVE_KNOWN)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+AutoExploreResult find_auto_explore_step(const FloorType &floor, const Pos2D &p_pos)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    if (h <= 2 || w <= 2 || !floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return {};
+    }
+
+    std::vector<char> first_dir(static_cast<size_t>(h) * static_cast<size_t>(w), '\0');
+    const auto idx_of = [w](int y, int x) -> size_t {
+        return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    };
+
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    std::queue<Pos2D> q;
+    first_dir[idx_of(p_pos.y, p_pos.x)] = '5';
+    q.push(p_pos);
+
+    bool has_dark_adjacent = false;
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const bool is_origin = (cur == p_pos);
+        const char root_dir = first_dir[idx_of(cur.y, cur.x)];
+
+        for (const auto &d : DIRS) {
+            const Pos2D npos(cur.y + d[0], cur.x + d[1]);
+            if (!floor.contains(npos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+                continue;
+            }
+
+            const auto &ngrid = floor.get_grid(npos);
+
+            // 未探索タイルに隣接する既知通行可能マス＝探索フロンティア
+            if (!(ngrid.info & CAVE_KNOWN)) {
+                if (!is_origin) {
+                    return { AutoExploreResult::Kind::MOVE, root_dir, 0 };
+                }
+                has_dark_adjacent = true;
+                continue;
+            }
+
+            // 奥に未探索領域がある閉じた扉は自動開放対象にする
+            if (ngrid.is_closed_door(true)) {
+                const int door_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_doors.contains(door_key) && has_unexplored_neighbor(floor, npos)) {
+                    if (is_origin) {
+                        return {
+                            AutoExploreResult::Kind::OPEN_DOOR,
+                            delta_to_dir_char(npos.y - p_pos.y, npos.x - p_pos.x),
+                            door_key
+                        };
+                    }
+                    return { AutoExploreResult::Kind::MOVE, root_dir, door_key };
+                }
+                continue;
+            }
+
+            const size_t nidx = idx_of(npos.y, npos.x);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            if (is_auto_passable_tile(floor, npos)) {
+                first_dir[nidx] = is_origin ? delta_to_dir_char(d[0], d[1]) : root_dir;
+                q.push(npos);
+            }
+        }
+    }
+
+    if (has_dark_adjacent) {
+        return { AutoExploreResult::Kind::DARK_BLOCKED, '\0', 0 };
+    }
+    return {};
+}
+
+std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
+{
+    if (!floor.is_underground()) {
+        stop_auto_combat("町や地上では自動探索できません（ダンジョン内で使用してください）", true);
+        return {};
+    }
+
+    const auto &effects = *p_ptr->effects();
+    if (effects.blindness().is_active()) {
+        stop_auto_combat("盲目状態のため自動探索を停止しました", true);
+        return {};
+    }
+    if (effects.confusion().is_active()) {
+        stop_auto_combat("混乱状態のため自動探索を停止しました", true);
+        return {};
+    }
+    if (effects.hallucination().is_active()) {
+        stop_auto_combat("幻覚状態のため自動探索を停止しました", true);
+        return {};
+    }
+
+    if (floor.generated_turn != g_state.auto_explore_floor_turn) {
+        g_state.auto_explore_floor_turn = floor.generated_turn;
+        g_state.auto_door_tries.clear();
+        g_state.auto_skipped_doors.clear();
+    }
+
+    for (int retry = 0; retry < 8; ++retry) {
+        const auto res = find_auto_explore_step(floor, p_pos);
+        if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+            return std::string(1, res.dir);
+        }
+        if (res.kind == AutoExploreResult::Kind::OPEN_DOOR && res.dir != '\0') {
+            const int tries = ++g_state.auto_door_tries[res.door_key];
+            if (tries > 4) {
+                g_state.auto_skipped_doors.insert(res.door_key);
+                continue;
+            }
+            if (easy_open) {
+                return std::string(1, res.dir);
+            }
+            g_state.pending_auto_action = PendingAutoAction::OPEN_DOOR_DIR;
+            g_state.pending_open_dir = res.dir;
+            return "o";
+        }
+        if (res.kind == AutoExploreResult::Kind::DARK_BLOCKED) {
+            stop_auto_combat("明かりがないため自動探索を停止しました（光源を確認してください）", true);
+            return {};
+        }
+        break;
+    }
+
+    stop_auto_combat("この階の探索が完了しました！（階段から次の階へ進めます）", true);
+    return {};
+}
+
 std::string step_auto_combat()
 {
     auto &world = AngbandWorld::get_instance();
     if (p_ptr == nullptr || p_ptr->is_dead || !world.character_dungeon || p_ptr->current_floor_ptr == nullptr) {
-        stop_auto_combat("ダンジョン内でのみ自動戦闘を使用できます", true);
+        stop_auto_combat("ダンジョン内でのみオートモードを使用できます", true);
         return {};
     }
 
     if (world.is_wild_mode()) {
-        stop_auto_combat("広域マップでは自動戦闘を使用できません", true);
+        stop_auto_combat("広域マップではオートモードを使用できません", true);
         return {};
     }
 
     // HP低下チェックはメッセージ送り(-more-)中も含めて常に最優先で判定する
     const int hp_pct = std::clamp(g_state.auto_combat_hp_pct.load(), 10, 95);
     if (p_ptr->mhp > 0 && static_cast<long long>(p_ptr->chp) * 100LL <= static_cast<long long>(p_ptr->mhp) * static_cast<long long>(hp_pct)) {
-        stop_auto_combat("HPが " + std::to_string(hp_pct) + "% 以下になったため自動戦闘を停止しました", true);
+        stop_auto_combat("HPが " + std::to_string(hp_pct) + "% 以下になったためオートを停止しました", true);
         return {};
     }
 
@@ -621,7 +799,7 @@ std::string step_auto_combat()
     }
 
     if (!ctx) {
-        stop_auto_combat("入力待ち状態が不明なため自動戦闘を停止しました", true);
+        stop_auto_combat("入力待ち状態が不明なためオートを停止しました", true);
         return {};
     }
 
@@ -634,7 +812,7 @@ std::string step_auto_combat()
             g_state.pending_auto_action = PendingAutoAction::AIM_TARGET;
             return std::string(1, label);
         }
-        stop_auto_combat("矢弾の選択画面を処理できないため自動戦闘を停止しました", true);
+        stop_auto_combat("矢弾の選択画面を処理できないためオートを停止しました", true);
         return {};
     }
 
@@ -645,34 +823,47 @@ std::string step_auto_combat()
         if (dir_details != nullptr && dir_details->has_target) {
             return "5";
         }
-        stop_auto_combat("ターゲットを見失ったため自動戦闘を停止しました", true);
+        stop_auto_combat("ターゲットを見失ったためオートを停止しました", true);
+        return {};
+    }
+
+    // 3b. 扉開放コマンドの方向入力ステップ
+    if (ctx->kind == InputKind::DIRECTION && g_state.pending_auto_action == PendingAutoAction::OPEN_DOOR_DIR) {
+        const char dir = g_state.pending_open_dir;
+        g_state.pending_open_dir = '\0';
+        g_state.pending_auto_action = PendingAutoAction::NONE;
+        if (dir != '\0') {
+            return std::string(1, dir);
+        }
+        stop_auto_combat("扉の方向指定に失敗したためオートを停止しました", true);
         return {};
     }
 
     // 4. 通常コマンド入力以外の確認画面などでは即座に安全停止
     if (ctx->kind != InputKind::COMMAND) {
-        stop_auto_combat("確認またはメニュー画面のため自動戦闘を停止しました", true);
+        stop_auto_combat("確認またはメニュー画面のためオートを停止しました", true);
         return {};
     }
 
     g_state.pending_auto_action = PendingAutoAction::NONE;
     g_state.pending_ammo_label = '\0';
+    g_state.pending_open_dir = '\0';
 
     if (const auto *cmd_details = std::get_if<CommandInputDetails>(&ctx->details)) {
         if (cmd_details->shopping || cmd_details->item_list.has_value()) {
-            stop_auto_combat("店・一覧画面のため自動戦闘を停止しました", true);
+            stop_auto_combat("店・一覧画面のためオートを停止しました", true);
             return {};
         }
     }
 
     // 空腹・持ち物満杯の安全停止チェック
     if (p_ptr->food < PY_FOOD_ALERT) {
-        stop_auto_combat("空腹になったため自動戦闘を停止しました", true);
+        stop_auto_combat("空腹になったためオートを停止しました", true);
         return {};
     }
 
     if (p_ptr->inven_cnt >= INVEN_PACK) {
-        stop_auto_combat("持ち物が満杯のため自動戦闘を停止しました", true);
+        stop_auto_combat("持ち物が満杯のためオートを停止しました", true);
         return {};
     }
 
@@ -680,7 +871,7 @@ std::string step_auto_combat()
     if (world.game_turn == g_state.last_auto_turn) {
         ++g_state.auto_stall_count;
         if (g_state.auto_stall_count >= 6) {
-            stop_auto_combat("行動が進まないため自動戦闘を停止しました", true);
+            stop_auto_combat("行動が進まないためオートを停止しました", true);
             return {};
         }
     } else {
@@ -733,6 +924,9 @@ std::string step_auto_combat()
     }
 
     if (enemies.empty()) {
+        if (g_state.auto_explore_enabled.load()) {
+            return step_auto_explore(floor, p_pos);
+        }
         stop_auto_combat("周囲に敵がいないため自動戦闘を終了しました", true);
         return {};
     }
@@ -1408,7 +1602,7 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoComba
 {
     const bool enable = (jEnabled == JNI_TRUE);
     if (!enable) {
-        stop_auto_combat("自動戦闘を停止しました", false);
+        stop_auto_combat("オートモードを停止しました", false);
         return;
     }
 
@@ -1431,8 +1625,9 @@ JNIEXPORT jboolean JNICALL Java_org_hengband_android_NativeBridge_nativeIsAutoCo
 }
 
 JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeConfigureAutoCombat(
-    JNIEnv *env, jclass /*clazz*/, jint style, jint hpThresholdPct, jint delayMs, jstring jRangedMacro)
+    JNIEnv *env, jclass /*clazz*/, jboolean jAutoExplore, jint style, jint hpThresholdPct, jint delayMs, jstring jRangedMacro)
 {
+    g_state.auto_explore_enabled.store(jAutoExplore == JNI_TRUE);
     g_state.auto_combat_style.store(std::clamp(static_cast<int>(style), 0, 2));
     g_state.auto_combat_hp_pct.store(std::clamp(static_cast<int>(hpThresholdPct), 10, 95));
     g_state.auto_combat_delay_ms.store(std::clamp(static_cast<int>(delayMs), 20, 1000));

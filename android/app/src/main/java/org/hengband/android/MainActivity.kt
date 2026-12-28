@@ -59,6 +59,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var padMode = 2 // 2 = full (quick bar + D-pad), 1 = compact (quick bar only), 0 = hidden
     private var padSizeMode = 1 // 0 = small, 1 = normal (large & comfy), 2 = extra large
     private var repeatSpeedMode = 1 // 0 = slow, 1 = normal, 2 = fast
+    private var autoExploreEnabled = true
     private var autoCombatStyle = NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE
     private var autoCombatHpPct = 60
     private var autoCombatSpeedMode = 1 // 0 = slow (180ms), 1 = normal (95ms), 2 = fast (45ms)
@@ -75,6 +76,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         padMode = prefs.getInt("pad_mode", 2)
         padSizeMode = prefs.getInt("pad_size", 1).coerceIn(0, 2)
         repeatSpeedMode = prefs.getInt("repeat_speed", 1).coerceIn(0, 2)
+        autoExploreEnabled = prefs.getBoolean("auto_explore", true)
         autoCombatStyle = prefs.getInt("auto_style", NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE).coerceIn(0, 2)
         autoCombatHpPct = prefs.getInt("auto_hp_pct", 60).coerceIn(10, 95)
         autoCombatSpeedMode = prefs.getInt("auto_speed", 1).coerceIn(0, 2)
@@ -679,6 +681,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     private fun applyAutoCombatConfig() {
         NativeBridge.nativeConfigureAutoCombat(
+            autoExplore = autoExploreEnabled,
             style = autoCombatStyle,
             hpThresholdPct = autoCombatHpPct,
             delayMs = getAutoCombatDelayMs(),
@@ -711,11 +714,11 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
         if (::autoQuickButton.isInitialized) {
             if (autoCombatActive) {
-                autoQuickButton.text = "⏹ 自動停止"
+                autoQuickButton.text = "⏹ オート停止"
                 autoQuickButton.background = makeRoundedBg("#B91C1C", "#FCA5A5", 7)
                 autoQuickButton.setTextColor(Color.WHITE)
             } else {
-                autoQuickButton.text = "⚔ 自動戦闘"
+                autoQuickButton.text = if (autoExploreEnabled) "⚡ オート探索" else "⚔ 自動戦闘"
                 autoQuickButton.background = makeRoundedBg("#24362E", "#3D6352", 7)
                 autoQuickButton.setTextColor(Color.parseColor("#A7F3D0"))
             }
@@ -852,13 +855,9 @@ class MainActivity : Activity(), NativeBridge.Callback {
             2 -> "大"
             else -> "標準"
         }
-        val autoStyleLabel = when (autoCombatStyle) {
-            NativeBridge.AUTO_STYLE_MELEE -> "近接"
-            NativeBridge.AUTO_STYLE_MACRO_OR_MELEE -> "マクロ+近接"
-            else -> "射撃+近接"
-        }
+        val autoModeLabel = if (autoExploreEnabled) "探索+戦闘" else "戦闘のみ"
         val items = arrayOf(
-            "自動戦闘の設定（$autoStyleLabel / HP${autoCombatHpPct}%停止）",
+            "オート設定（$autoModeLabel / HP${autoCombatHpPct}%停止）",
             "セーブして終了 (Ctrl+X)",
             "今すぐセーブ＆自動退避 (Ctrl+S)",
             "退避セーブから復活 / 履歴管理",
@@ -1098,6 +1097,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     private fun showAutoCombatSettingsDialog() {
         stopKeyRepeat()
+        val modeLabel = if (autoExploreEnabled) "自動探索＋自動戦闘（おすすめ）" else "自動戦闘のみ（探索は手動）"
         val styleLabel = when (autoCombatStyle) {
             NativeBridge.AUTO_STYLE_MELEE -> "近接のみ"
             NativeBridge.AUTO_STYLE_MACRO_OR_MELEE -> "カスタム遠距離マクロ＋近接"
@@ -1110,23 +1110,44 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
         val macroPreview = if (autoCombatRangedMacro.isBlank()) "未設定" else autoCombatRangedMacro
         val items = arrayOf(
+            "動作モード: $modeLabel",
             "戦闘スタイル: $styleLabel",
             "HP 停止ライン: ${autoCombatHpPct}% 以下で自動停止",
-            "自動戦闘スピード: $speedLabel",
+            "オート速度: $speedLabel",
             "遠距離マクロ設定: $macroPreview"
         )
 
         AlertDialog.Builder(this)
-            .setTitle("自動戦闘の設定")
+            .setTitle("オートモード設定")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showAutoCombatStyleDialog()
-                    1 -> showAutoCombatHpDialog()
-                    2 -> showAutoCombatSpeedDialog()
-                    3 -> showAutoCombatMacroDialog()
+                    0 -> showAutoModeTypeDialog()
+                    1 -> showAutoCombatStyleDialog()
+                    2 -> showAutoCombatHpDialog()
+                    3 -> showAutoCombatSpeedDialog()
+                    4 -> showAutoCombatMacroDialog()
                 }
             }
             .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    private fun showAutoModeTypeDialog() {
+        val choices = arrayOf(
+            "自動探索＋自動戦闘（おすすめ・未探索エリアと扉を巡回し敵を自動撃破）",
+            "自動戦闘のみ（探索は手動・視界内の敵を倒したら自動終了）"
+        )
+        val currentIdx = if (autoExploreEnabled) 0 else 1
+        AlertDialog.Builder(this)
+            .setTitle("オート動作モード")
+            .setSingleChoiceItems(choices, currentIdx) { dialog, which ->
+                autoExploreEnabled = (which == 0)
+                prefs.edit().putBoolean("auto_explore", autoExploreEnabled).apply()
+                applyAutoCombatConfig()
+                updateAutoCombatButtonStyle()
+                dialog.dismiss()
+            }
+            .setNegativeButton("戻る") { _, _ -> showAutoCombatSettingsDialog() }
             .show()
     }
 
@@ -1177,10 +1198,10 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val labels = arrayOf(
             "ゆっくり (180ms / 状況を確認しやすい)",
             "標準 (95ms / バランス重視)",
-            "速い (45ms / サクサク殲滅)"
+            "速い (45ms / サクサク探索＆殲滅)"
         )
         AlertDialog.Builder(this)
-            .setTitle("自動戦闘スピード")
+            .setTitle("オート速度")
             .setSingleChoiceItems(labels, autoCombatSpeedMode) { dialog, which ->
                 autoCombatSpeedMode = which
                 prefs.edit().putInt("auto_speed", autoCombatSpeedMode).apply()
@@ -1221,14 +1242,14 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     private fun showHelpDialog() {
         val msg = """
-            【自動戦闘モード（AUTO）】
-            ・上部の「AUTO」またはクイックバーの「⚔ 自動戦闘」を押すと、視界内の敵対モンスターを自動で攻撃します（探索は手動）。
-            ・隣接する敵は近接攻撃し、離れた敵は設定に応じて射撃／遠距離マクロ／安全な最短経路で接近します。
+            【オート探索＆自動戦闘（AUTO）】
+            ・上部の「AUTO」またはクイックバーの「⚡ オート探索」を押すと、ダンジョン内の未探索エリアと閉じた扉を自動で探索し、敵を見つけたら自動で戦闘します。
+            ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（階段移動は手動で安全に行えます）。
             ・以下の条件で自動的に安全停止します:
               1. HPが設定ライン（初期値 60%）以下になった時
-              2. 空腹になった時・持ち物が満杯になった時・視界内の敵を全滅させた時
-              3. 確認プロンプト等が出た時・手動でキー／パッドを押した時
-            ・「AUTO」ボタンを長押し、または「Menu → 自動戦闘の設定」から戦闘スタイル・HPライン・速度・遠距離マクロを変更できます。
+              2. 空腹・持ち物満杯・盲目／混乱／幻覚・明かり切れの時
+              3. 確認プロンプトが出た時・手動でキー／パッドを押した時
+            ・「AUTO」ボタンを長押し、または「Menu → オート設定」から「自動探索＋自動戦闘 / 自動戦闘のみ」切替・戦闘スタイル・HPライン・速度を変更できます。
 
             【基本操作】
             ・左下の8方向パッドはタップで1歩、押しっぱなしで連続移動します（メニューから速度・サイズ変更可）。

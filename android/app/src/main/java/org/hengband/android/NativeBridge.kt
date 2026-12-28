@@ -64,6 +64,7 @@ object NativeBridge {
 
     @JvmStatic
     external fun nativeConfigureAutoCombat(
+        autoExplore: Boolean,
         style: Int,
         hpThresholdPct: Int,
         delayMs: Int,
