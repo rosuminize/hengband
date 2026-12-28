@@ -43,12 +43,13 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private lateinit var stealthOverlay: FrameLayout
     private lateinit var stealthHintText: TextView
     private lateinit var quickBarScroll: HorizontalScrollView
+    private lateinit var quickBarRow: LinearLayout
     private lateinit var padContainer: LinearLayout
     private lateinit var numpadContainer: LinearLayout
     private lateinit var runToggleButton: Button
     private lateinit var termCycleButton: Button
     private lateinit var autoToolbarButton: Button
-    private lateinit var autoQuickButton: Button
+    private var autoQuickButton: Button? = null
     private lateinit var padToggleButton: Button
     private lateinit var numpadToggleButton: Button
 
@@ -80,8 +81,63 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var autoCombatSpeedMode = 1 // 0 = slow (180ms), 1 = normal (95ms), 2 = fast (45ms)
     private var autoCombatRangedMacro = ""
     private var currentPlayerName = "PLAYER"
+    private var quickBarVisibleIds: MutableSet<String> = mutableSetOf()
 
     private val prefs by lazy { getSharedPreferences("hengband_prefs", Context.MODE_PRIVATE) }
+
+    private data class QuickBarItem(
+        val id: String,
+        val label: String,
+        val menuName: String,
+        val defaultVisible: Boolean,
+        val bgHex: String = "#1E2530",
+        val textHex: String = "#E6EDF3",
+        val textSp: Float = 13.5f,
+        val minWidthDp: Int = 52,
+        val bold: Boolean = false,
+        val action: () -> Unit
+    )
+
+    private fun getQuickBarCatalog(): List<QuickBarItem> = listOf(
+        QuickBarItem("auto", "⚡ オート探索", "⚡ オート探索 / 自動戦闘", true, "#24362E", "#A7F3D0", 13.5f, 86, true) { toggleAutoCombat() },
+        QuickBarItem("stealth", "🌑 画面OFF", "🌑 画面OFF（ステルス）", true, "#1A1F29", "#CBD5E1", 13f, 76, true) { setStealthScreenOff(true) },
+        QuickBarItem("stairs_up", "↑上階段", "↑上階段へ移動", true, "#1E3246", "#93C5FD", 13f, 64, true) { startAutoStairs(true) },
+        QuickBarItem("stairs_down", "↓下階段", "↓下階段へ移動", true, "#1E3246", "#93C5FD", 13f, 64, true) { startAutoStairs(false) },
+        QuickBarItem("return_home", "🏠 徒歩帰還", "🏠 徒歩帰還（満杯OK）", true, "#2D2546", "#DDD6FE", 13f, 78, true) { startAutoReturnToSurface() },
+        QuickBarItem("stair_go_up", "< 上り", "< 階段を上る", true) { NativeBridge.nativePushKey('<'.code) },
+        QuickBarItem("stair_go_down", "> 下り", "> 階段を下りる", true) { NativeBridge.nativePushKey('>'.code) },
+        QuickBarItem("rest", "R 休む", "R 休む", true) { NativeBridge.nativePushKey('R'.code) },
+        QuickBarItem("scroll", "r 巻物", "r 巻物を読む", true) { NativeBridge.nativePushKey('r'.code) },
+        QuickBarItem("quaff", "q 薬", "q 薬を飲む", true) { NativeBridge.nativePushKey('q'.code) },
+        QuickBarItem("equip", "e 装備", "e 装備一覧", true) { NativeBridge.nativePushKey('e'.code) },
+        QuickBarItem("fire", "f 射撃", "f 射撃", true) { NativeBridge.nativePushKey('f'.code) },
+        QuickBarItem("look", "l 見る", "l 周囲を見る", true) { NativeBridge.nativePushKey('l'.code) },
+        QuickBarItem("search", "s 探索", "s 周囲を探索", true) { NativeBridge.nativePushKey('s'.code) },
+        QuickBarItem("char", "C 状態", "C キャラクター状態", true) { NativeBridge.nativePushKey('C'.code) },
+        QuickBarItem("map", "M 地図", "M ダンジョン地図", true) { NativeBridge.nativePushKey('M'.code) },
+        QuickBarItem("macro", "@ マクロ", "@ マクロ設定", true) { NativeBridge.nativePushKey('@'.code) },
+        QuickBarItem("options", "= 設定", "= ゲームオプション", true) { NativeBridge.nativePushKey('='.code) },
+        QuickBarItem("history", "^P 履歴", "^P メッセージ履歴", true) { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_P) },
+        QuickBarItem("magic", "m 魔法", "m 魔法・特殊能力", false) { NativeBridge.nativePushKey('m'.code) },
+        QuickBarItem("pickup", "g 拾う", "g 足元を拾う", false) { NativeBridge.nativePushKey('g'.code) },
+        QuickBarItem("open", "o 開く", "o 扉・箱を開く", false) { NativeBridge.nativePushKey('o'.code) },
+        QuickBarItem("close", "c 閉", "c 扉を閉める", false) { NativeBridge.nativePushKey('c'.code) },
+        QuickBarItem("inv", "i 持物", "i 持ち物一覧（パッド重複）", false) { NativeBridge.nativePushKey('i'.code) },
+        QuickBarItem("yes", "y", "y はい（パッド重複）", false) { NativeBridge.nativePushKey('y'.code) },
+        QuickBarItem("no", "n", "n いいえ（パッド重複）", false) { NativeBridge.nativePushKey('n'.code) },
+        QuickBarItem("enter", "↵Menu", "↵Menu（パッド重複）", false, "#2B3A4E", "#FFD580") { NativeBridge.nativePushKey(NativeBridge.KEY_ENTER) },
+        QuickBarItem("esc", "ESC", "ESC（パッド重複）", false, "#2B3A4E", "#FFD580") { NativeBridge.nativePushKey(NativeBridge.KEY_ESC) },
+        QuickBarItem("space", "Space", "Space（パッド重複）", false) { NativeBridge.nativePushKey(NativeBridge.KEY_SPACE) },
+        QuickBarItem("zero", "0", "0（テンキー重複）", false) { NativeBridge.nativePushKey('0'.code) },
+        QuickBarItem("bs", "⌫", "⌫ 削除（テンキー重複）", false) { NativeBridge.nativePushKey(NativeBridge.KEY_BACKSPACE) },
+        QuickBarItem("tab", "Tab", "Tab", false) { NativeBridge.nativePushKey(NativeBridge.KEY_TAB) },
+        QuickBarItem("redraw", "^R 再描", "^R 再描画（Menu重複）", false) { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R) },
+        QuickBarItem("save_quit", "^X 保存", "^X 保存終了（Menu重複）", false) { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X) }
+    )
+
+    private fun getDefaultQuickBarIds(): MutableSet<String> {
+        return getQuickBarCatalog().filter { it.defaultVisible }.map { it.id }.toMutableSet()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,6 +155,12 @@ class MainActivity : Activity(), NativeBridge.Callback {
         autoCombatHpPct = prefs.getInt("auto_hp_pct", 60).coerceIn(10, 95)
         autoCombatSpeedMode = prefs.getInt("auto_speed", 1).coerceIn(0, 2)
         autoCombatRangedMacro = prefs.getString("auto_macro", "") ?: ""
+        val savedQuickIds = prefs.getStringSet("quick_bar_visible_ids", null)
+        quickBarVisibleIds = if (savedQuickIds != null) {
+            savedQuickIds.toMutableSet()
+        } else {
+            getDefaultQuickBarIds()
+        }
         val startNewGame = prefs.getBoolean("pending_new_game", false)
         if (startNewGame) {
             prefs.edit().putBoolean("pending_new_game", false).apply()
@@ -361,164 +423,77 @@ class MainActivity : Activity(), NativeBridge.Callback {
             setBackgroundColor(Color.parseColor("#11161D"))
         }
 
-        val row = LinearLayout(this).apply {
+        quickBarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(3), dp(4), dp(3))
         }
 
-        // 先頭に自動戦闘トグルボタンを配置（長押しで詳細設定）
-        autoQuickButton = makeKeyButton(
-            label = "⚔ 自動戦闘",
-            bgHex = "#24362E",
-            textHex = "#A7F3D0",
-            textSp = 13.5f,
-            onClick = { toggleAutoCombat() }
-        ).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            minWidth = dp(86)
-            setPadding(dp(10), 0, dp(10), 0)
-            setOnLongClickListener {
-                showAutoCombatSettingsDialog()
-                true
-            }
-        }
-        row.addView(
-            autoQuickButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            ).apply {
-                setMargins(dp(3), 0, dp(3), 0)
-            }
-        )
+        rebuildQuickKeyBar()
+        scroll.addView(quickBarRow)
+        return scroll
+    }
 
-        // 画面表示 OFF ボタン（オート探索を裏で動かしたまま真っ黒表示にする）
-        val quickStealthBtn = makeKeyButton(
-            label = "🌑 画面OFF",
-            bgHex = "#1A1F29",
-            textHex = "#CBD5E1",
-            textSp = 13f,
-            onClick = { setStealthScreenOff(true) }
-        ).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            minWidth = dp(76)
-            setPadding(dp(8), 0, dp(8), 0)
-        }
-        row.addView(
-            quickStealthBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            ).apply {
-                setMargins(dp(2), 0, dp(3), 0)
-            }
-        )
+    private fun rebuildQuickKeyBar() {
+        if (!::quickBarRow.isInitialized) return
+        quickBarRow.removeAllViews()
+        autoQuickButton = null
 
-        // 階段まで自動移動（上り・下り）
-        val stairButtons = listOf(
-            "↑上階段" to true,
-            "↓下階段" to false
-        )
-        for ((label, goUp) in stairButtons) {
+        for (item in getQuickBarCatalog()) {
+            if (!quickBarVisibleIds.contains(item.id)) continue
             val btn = makeKeyButton(
-                label = label,
-                bgHex = "#1E3246",
-                textHex = "#93C5FD",
-                textSp = 13f,
-                onClick = { startAutoStairs(goUp) }
+                label = item.label,
+                bgHex = item.bgHex,
+                textHex = item.textHex,
+                textSp = item.textSp,
+                onClick = item.action
             ).apply {
-                typeface = Typeface.DEFAULT_BOLD
-                minWidth = dp(64)
-                setPadding(dp(8), 0, dp(8), 0)
-            }
-            row.addView(
-                btn,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.MATCH_PARENT
-                ).apply {
-                    setMargins(dp(2), 0, dp(3), 0)
+                if (item.bold) {
+                    typeface = Typeface.DEFAULT_BOLD
                 }
-            )
-        }
-
-        // 持ち物満杯でも地上まで自動で上り階段を探して登り続ける徒歩帰還ボタン
-        val returnBtn = makeKeyButton(
-            label = "🏠 徒歩帰還",
-            bgHex = "#2D2546",
-            textHex = "#DDD6FE",
-            textSp = 13f,
-            onClick = { startAutoReturnToSurface() }
-        ).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            minWidth = dp(78)
-            setPadding(dp(8), 0, dp(8), 0)
-        }
-        row.addView(
-            returnBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            ).apply {
-                setMargins(dp(2), 0, dp(3), 0)
+                minWidth = dp(item.minWidthDp)
+                setPadding(dp(9), 0, dp(9), 0)
+                if (item.id == "auto") {
+                    setOnLongClickListener {
+                        showAutoCombatSettingsDialog()
+                        true
+                    }
+                }
             }
-        )
-
-        val keys: List<Pair<String, () -> Unit>> = listOf(
-            "↵Menu" to { NativeBridge.nativePushKey(NativeBridge.KEY_ENTER) },
-            "ESC" to { NativeBridge.nativePushKey(NativeBridge.KEY_ESC) },
-            "Space" to { NativeBridge.nativePushKey(NativeBridge.KEY_SPACE) },
-            "y" to { NativeBridge.nativePushKey('y'.code) },
-            "n" to { NativeBridge.nativePushKey('n'.code) },
-            "0" to { NativeBridge.nativePushKey('0'.code) },
-            "⌫" to { NativeBridge.nativePushKey(NativeBridge.KEY_BACKSPACE) },
-            "Tab" to { NativeBridge.nativePushKey(NativeBridge.KEY_TAB) },
-            "i 持物" to { NativeBridge.nativePushKey('i'.code) },
-            "e 装備" to { NativeBridge.nativePushKey('e'.code) },
-            "m 魔法" to { NativeBridge.nativePushKey('m'.code) },
-            "g 拾う" to { NativeBridge.nativePushKey('g'.code) },
-            "r 巻物" to { NativeBridge.nativePushKey('r'.code) },
-            "q 薬" to { NativeBridge.nativePushKey('q'.code) },
-            "f 射撃" to { NativeBridge.nativePushKey('f'.code) },
-            "l 見る" to { NativeBridge.nativePushKey('l'.code) },
-            "s 探索" to { NativeBridge.nativePushKey('s'.code) },
-            "R 休む" to { NativeBridge.nativePushKey('R'.code) },
-            "o 開く" to { NativeBridge.nativePushKey('o'.code) },
-            "c 閉" to { NativeBridge.nativePushKey('c'.code) },
-            "< 上り" to { NativeBridge.nativePushKey('<'.code) },
-            "> 下り" to { NativeBridge.nativePushKey('>'.code) },
-            "C 状態" to { NativeBridge.nativePushKey('C'.code) },
-            "M 地図" to { NativeBridge.nativePushKey('M'.code) },
-            "@ マクロ" to { NativeBridge.nativePushKey('@'.code) },
-            "= 設定" to { NativeBridge.nativePushKey('='.code) },
-            "^P 履歴" to { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_P) },
-            "^R 再描" to { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R) },
-            "^X 保存" to { NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X) }
-        )
-
-        for ((label, action) in keys) {
-            val isPrimary = label == "↵Menu" || label == "ESC"
-            val btn = makeKeyButton(
-                label = label,
-                bgHex = if (isPrimary) "#2B3A4E" else "#1E2530",
-                textHex = if (isPrimary) "#FFD580" else "#E6EDF3",
-                textSp = 13.5f,
-                onClick = action
-            )
+            if (item.id == "auto") {
+                autoQuickButton = btn
+            }
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.MATCH_PARENT
             ).apply {
-                setMargins(dp(3), 0, dp(3), 0)
+                setMargins(dp(2), 0, dp(3), 0)
             }
-            btn.minWidth = dp(50)
-            btn.setPadding(dp(10), 0, dp(10), 0)
-            row.addView(btn, lp)
+            quickBarRow.addView(btn, lp)
         }
 
-        scroll.addView(row)
-        return scroll
+        // 末尾に表示編集ボタン（⚙）を置いてすぐカスタマイズできるようにする
+        val editBtn = makeKeyButton(
+            label = "⚙ 編集",
+            bgHex = "#161D27",
+            textHex = "#94A3B8",
+            textSp = 12.5f,
+            onClick = { showQuickBarCustomizeDialog() }
+        ).apply {
+            minWidth = dp(56)
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        quickBarRow.addView(
+            editBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply {
+                setMargins(dp(4), 0, dp(4), 0)
+            }
+        )
+
+        updateAutoCombatButtonStyle()
     }
 
     private fun buildControlPad(): LinearLayout {
@@ -622,30 +597,38 @@ class MainActivity : Activity(), NativeBridge.Callback {
         )
         actionCol.addView(r2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Row 3: 持物 i, 魔法 m, 123 数字パッド切替
+        // Row 3: 持物 i, y, n, 123 数字パッド切替
         val r3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r3.addView(
             makeKeyButton("持物 i", "#1E2530", "#D2DCE6", 13f) {
                 NativeBridge.nativePushKey('i'.code)
             }.apply { typeface = Typeface.DEFAULT_BOLD },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(3), dp(3), dp(3), dp(3))
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.05f).apply {
+                setMargins(dp(3), dp(3), dp(2), dp(3))
             }
         )
         r3.addView(
-            makeKeyButton("魔法 m", "#1E2530", "#D2DCE6", 13f) {
-                NativeBridge.nativePushKey('m'.code)
+            makeKeyButton("y", "#233B2E", "#A7F3D0", 15f) {
+                NativeBridge.nativePushKey('y'.code)
             }.apply { typeface = Typeface.DEFAULT_BOLD },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(3), dp(3), dp(3), dp(3))
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.72f).apply {
+                setMargins(dp(2), dp(3), dp(2), dp(3))
             }
         )
         r3.addView(
-            makeKeyButton("123", "#27374D", "#FFD580", 14.5f) {
+            makeKeyButton("n", "#3E262B", "#FCA5A5", 15f) {
+                NativeBridge.nativePushKey('n'.code)
+            }.apply { typeface = Typeface.DEFAULT_BOLD },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.72f).apply {
+                setMargins(dp(2), dp(3), dp(2), dp(3))
+            }
+        )
+        r3.addView(
+            makeKeyButton("123", "#27374D", "#FFD580", 14f) {
                 toggleNumpadMode()
             }.apply { typeface = Typeface.DEFAULT_BOLD },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                setMargins(dp(3), dp(3), dp(3), dp(3))
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.85f).apply {
+                setMargins(dp(2), dp(3), dp(3), dp(3))
             }
         )
         actionCol.addView(r3, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -931,15 +914,15 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 autoToolbarButton.setTextColor(Color.parseColor("#A7F3D0"))
             }
         }
-        if (::autoQuickButton.isInitialized) {
+        autoQuickButton?.let { btn ->
             if (autoCombatActive) {
-                autoQuickButton.text = "⏹ オート停止"
-                autoQuickButton.background = makeRoundedBg("#B91C1C", "#FCA5A5", 7)
-                autoQuickButton.setTextColor(Color.WHITE)
+                btn.text = "⏹ オート停止"
+                btn.background = makeRoundedBg("#B91C1C", "#FCA5A5", 7)
+                btn.setTextColor(Color.WHITE)
             } else {
-                autoQuickButton.text = if (autoExploreEnabled) "⚡ オート探索" else "⚔ 自動戦闘"
-                autoQuickButton.background = makeRoundedBg("#24362E", "#3D6352", 7)
-                autoQuickButton.setTextColor(Color.parseColor("#A7F3D0"))
+                btn.text = if (autoExploreEnabled) "⚡ オート探索" else "⚔ 自動戦闘"
+                btn.background = makeRoundedBg("#24362E", "#3D6352", 7)
+                btn.setTextColor(Color.parseColor("#A7F3D0"))
             }
         }
     }
@@ -1183,6 +1166,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             "徒歩で地上へ帰還（持ち物満杯OK）",
             "上り階段まで移動 (<)",
             "下り階段まで移動 (>)",
+            "クイックバー項目の表示設定",
             "セーブして終了 (Ctrl+X)",
             "今すぐセーブ＆自動退避 (Ctrl+S)",
             "退避セーブから復活 / 履歴管理",
@@ -1203,18 +1187,53 @@ class MainActivity : Activity(), NativeBridge.Callback {
                     2 -> startAutoReturnToSurface()
                     3 -> startAutoStairs(goUp = true)
                     4 -> startAutoStairs(goUp = false)
-                    5 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
-                    6 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
-                    7 -> showBackupManagerDialog()
-                    8 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
-                    9 -> terminalView.resetZoom()
-                    10 -> showPadSizeDialog()
-                    11 -> showRepeatSpeedDialog()
-                    12 -> showSaveSelectorDialog()
-                    13 -> showHelpDialog()
+                    5 -> showQuickBarCustomizeDialog()
+                    6 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
+                    7 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
+                    8 -> showBackupManagerDialog()
+                    9 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
+                    10 -> terminalView.resetZoom()
+                    11 -> showPadSizeDialog()
+                    12 -> showRepeatSpeedDialog()
+                    13 -> showSaveSelectorDialog()
+                    14 -> showHelpDialog()
                 }
             }
             .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun showQuickBarCustomizeDialog() {
+        val catalog = getQuickBarCatalog()
+        val labels = catalog.map { it.menuName }.toTypedArray()
+        val checked = BooleanArray(catalog.size) { i ->
+            quickBarVisibleIds.contains(catalog[i].id)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("クイックバー表示項目（ON/OFF）")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton("保存") { _, _ ->
+                val nextIds = mutableSetOf<String>()
+                for (i in catalog.indices) {
+                    if (checked[i]) {
+                        nextIds.add(catalog[i].id)
+                    }
+                }
+                quickBarVisibleIds = nextIds
+                prefs.edit().putStringSet("quick_bar_visible_ids", HashSet(nextIds)).apply()
+                rebuildQuickKeyBar()
+                showAutoToast("クイックバー表示を更新しました（${nextIds.size}項目）")
+            }
+            .setNeutralButton("初期設定に戻す") { _, _ ->
+                quickBarVisibleIds = getDefaultQuickBarIds()
+                prefs.edit().remove("quick_bar_visible_ids").apply()
+                rebuildQuickKeyBar()
+                showAutoToast("クイックバーをスッキリ初期設定に戻しました")
+            }
+            .setNegativeButton("キャンセル", null)
             .show()
     }
 
