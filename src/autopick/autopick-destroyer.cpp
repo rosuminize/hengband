@@ -178,6 +178,12 @@ static bool is_opt_confirm_destroy(PlayerType *player_ptr, ItemEntity *o_ptr)
         return false;
     }
 
+#ifdef __ANDROID__
+    if (o_ptr->inscription && (o_ptr->inscription->find("!k") != std::string::npos || o_ptr->inscription->find("!*") != std::string::npos)) {
+        return false;
+    }
+#endif
+
     return true;
 }
 

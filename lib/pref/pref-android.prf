@@ -9,6 +9,7 @@ Y:always_pickup
 # 常にプレイヤーを中心に置く
 Y:center_player
 
-# 簡易鑑定・鑑定時に自動破壊を適用する
+# 無価値な死体・骨・がらくた等の簡易自動破壊、および簡易鑑定・鑑定時の自動破壊を有効化
+Y:destroy_items
 Y:destroy_feeling
 Y:destroy_identify

@@ -8,7 +8,7 @@ import java.io.FileOutputStream
 object AssetExtractor {
     private const val ASSET_ROOT = "hengband_lib"
     private const val VERSION_FILE = ".asset_version"
-    private const val CURRENT_ASSET_VERSION = "3.0.2.7-beta-android-3"
+    private const val CURRENT_ASSET_VERSION = "3.0.2.7-beta-android-4"
 
     private val PRESERVE_EXISTING_DIRS = setOf("save", "save_backup", "user", "apex", "bone", "data")
 

@@ -19,6 +19,7 @@
 #include "view/object-describer.h"
 #include <algorithm>
 #ifdef __ANDROID__
+#include "game-option/auto-destruction-options.h"
 #include "main-android/main-android.h"
 #include "system/floor/floor-info.h"
 #endif
@@ -246,7 +247,7 @@ void update_inventory_arrangement(PlayerType *player_ptr)
 {
     auto &dur = DeferredUpdateRequests::get_instance();
 #ifdef __ANDROID__
-    if (hengband_android::is_android_auto_destroy_good_equip_enabled()) {
+    if (hengband_android::is_android_auto_destroy_good_equip_enabled() || destroy_items) {
         const bool in_dungeon = (player_ptr->current_floor_ptr != nullptr) && player_ptr->current_floor_ptr->is_underground();
         if (hengband_android::consume_android_auto_destroy_sweep_request(in_dungeon)) {
             for (const auto slot : INVEN_PACK_SLOTS) {

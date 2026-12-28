@@ -134,6 +134,21 @@ void rd_options()
                 ofs << "1\n";
             }
         }
+
+        const auto marker_v10 = marker_dir / ".migrated_android_opts_v10";
+        if (!std::filesystem::exists(marker_v10, ec)) {
+            for (const auto &option : option_info) {
+                const std::string_view name(option.text);
+                if (name == "destroy_items") {
+                    g_option_flags[option.flag_position] |= (1UL << option.offset);
+                }
+            }
+            std::filesystem::create_directories(marker_dir, ec);
+            std::ofstream ofs(marker_v10, std::ios::trunc);
+            if (ofs) {
+                ofs << "1\n";
+            }
+        }
     }
 #endif
 
