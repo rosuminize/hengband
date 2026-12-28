@@ -61,6 +61,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var padSizeMode = 1 // 0 = small, 1 = normal (large & comfy), 2 = extra large
     private var repeatSpeedMode = 1 // 0 = slow, 1 = normal, 2 = fast
     private var autoExploreEnabled = true
+    private var autoLootEnabled = true
     private var autoDestroyGoodEquip = true
     private var autoMultiplierMode = NativeBridge.AUTO_MULTIPLIER_BURST_OR_STOP
     private var autoCombatStyle = NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE
@@ -80,6 +81,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         padSizeMode = prefs.getInt("pad_size", 1).coerceIn(0, 2)
         repeatSpeedMode = prefs.getInt("repeat_speed", 1).coerceIn(0, 2)
         autoExploreEnabled = prefs.getBoolean("auto_explore", true)
+        autoLootEnabled = prefs.getBoolean("auto_loot", true)
         autoDestroyGoodEquip = prefs.getBoolean("auto_destroy_good_equip", true)
         autoMultiplierMode = prefs.getInt("auto_multiplier_mode", NativeBridge.AUTO_MULTIPLIER_BURST_OR_STOP).coerceIn(0, 2)
         autoCombatStyle = prefs.getInt("auto_style", NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE).coerceIn(0, 2)
@@ -770,6 +772,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             sweepNow = false
         )
         NativeBridge.nativeSetAutoMultiplierMode(autoMultiplierMode)
+        NativeBridge.nativeSetAutoLootEnabled(autoLootEnabled)
     }
 
     private fun toggleAutoCombat() {
@@ -1226,10 +1229,12 @@ class MainActivity : Activity(), NativeBridge.Callback {
             2 -> "速い (45ms)"
             else -> "標準 (95ms)"
         }
+        val lootLabel = if (autoLootEnabled) "ON（探索中に拾いに行く）" else "OFF"
         val destroyLabel = if (autoDestroyGoodEquip) "ON（自動破壊する）" else "OFF"
         val macroPreview = if (autoCombatRangedMacro.isBlank()) "未設定" else autoCombatRangedMacro
         val items = arrayOf(
             "動作モード: $modeLabel",
+            "アイテム・お金を積極的に拾う: $lootLabel",
             "戦闘スタイル: $styleLabel",
             "増殖モンスター対策: $multLabel",
             "HP 停止ライン: ${autoCombatHpPct}% 以下で自動停止",
@@ -1243,15 +1248,38 @@ class MainActivity : Activity(), NativeBridge.Callback {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> showAutoModeTypeDialog()
-                    1 -> showAutoCombatStyleDialog()
-                    2 -> showAutoMultiplierModeDialog()
-                    3 -> showAutoCombatHpDialog()
-                    4 -> showAutoCombatSpeedDialog()
-                    5 -> showAutoDestroyGoodEquipDialog()
-                    6 -> showAutoCombatMacroDialog()
+                    1 -> showAutoLootDialog()
+                    2 -> showAutoCombatStyleDialog()
+                    3 -> showAutoMultiplierModeDialog()
+                    4 -> showAutoCombatHpDialog()
+                    5 -> showAutoCombatSpeedDialog()
+                    6 -> showAutoDestroyGoodEquipDialog()
+                    7 -> showAutoCombatMacroDialog()
                 }
             }
             .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    private fun showAutoLootDialog() {
+        val choices = arrayOf(
+            "ON（見つけたアイテム・お金を積極的に拾いに行く・おすすめ）",
+            "OFF（探索中に拾いに行かない）"
+        )
+        val currentIdx = if (autoLootEnabled) 0 else 1
+        AlertDialog.Builder(this)
+            .setTitle("アイテム・お金を積極的に拾う")
+            .setSingleChoiceItems(choices, currentIdx) { dialog, which ->
+                autoLootEnabled = (which == 0)
+                prefs.edit().putBoolean("auto_loot", autoLootEnabled).apply()
+                NativeBridge.nativeSetAutoLootEnabled(autoLootEnabled)
+                showAutoToast(
+                    if (autoLootEnabled) "アイテム・お金の積極回収 ON"
+                    else "アイテム・お金の積極回収 OFF"
+                )
+                dialog.dismiss()
+            }
+            .setNegativeButton("戻る") { _, _ -> showAutoCombatSettingsDialog() }
             .show()
     }
 
@@ -1415,7 +1443,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private fun showHelpDialog() {
         val msg = """
             【オート探索＆自動戦闘（AUTO）】
-            ・上部の「AUTO」またはクイックバーの「⚡ オート探索」を押すと、ダンジョン内の未探索エリアと閉じた扉を自動で探索し、敵を見つけたら自動で戦闘します。
+            ・上部の「AUTO」またはクイックバーの「⚡ オート探索」を押すと、ダンジョン内の未探索エリア・閉じた扉・見つけたアイテムやお金（自動破壊対象は除外）を自動で回収・探索し、敵を見つけたら自動で戦闘します。
             ・クイックバーの「↑上階段」「↓下階段」（または Menu）を押すと、発見済みの最寄り上り階段(<)／下り階段(>)まで自動で安全移動します（到着後は手動で < / > を押して移動）。
             ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（ワーグ殲滅・ランダムクエスト等の討伐クエスト階では、クエスト達成対象を最優先で追跡・扉開放・罠解除・隠し扉探索・瓦礫掘削しながら積極的に討伐します）。
             ・増殖する敵（シラミ・スライム・カビ等）は標準で最優先で速攻処理し、3体以上になったらジリ貧になる前に自動停止します（設定から発見即停止／スルーにも変更可）。

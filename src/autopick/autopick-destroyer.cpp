@@ -187,7 +187,8 @@ static bool is_opt_confirm_destroy(PlayerType *player_ptr, ItemEntity *o_ptr)
     return true;
 }
 
-void auto_destroy_item(PlayerType *player_ptr, ItemEntity *o_ptr, int autopick_idx)
+#ifdef __ANDROID__
+bool will_android_auto_destroy_item(PlayerType *player_ptr, ItemEntity *o_ptr, int autopick_idx)
 {
     bool destroy = false;
     if (is_opt_confirm_destroy(player_ptr, o_ptr)) {
@@ -204,9 +205,32 @@ void auto_destroy_item(PlayerType *player_ptr, ItemEntity *o_ptr, int autopick_i
         }
     }
 
-#ifdef __ANDROID__
     if (!destroy && hengband_android::is_android_auto_destroy_good_equip_enabled() && is_android_good_or_lower_equip(o_ptr)) {
         if (autopick_idx < 0 || autopick_list[autopick_idx].action.has_none_of({ AutopickMethod::AUTOPICK, AutopickMethod::QUERY_AUTOPICK })) {
+            destroy = true;
+        }
+    }
+
+    return destroy;
+}
+#endif
+
+void auto_destroy_item(PlayerType *player_ptr, ItemEntity *o_ptr, int autopick_idx)
+{
+#ifdef __ANDROID__
+    const bool destroy = will_android_auto_destroy_item(player_ptr, o_ptr, autopick_idx);
+#else
+    bool destroy = false;
+    if (is_opt_confirm_destroy(player_ptr, o_ptr)) {
+        destroy = true;
+    }
+
+    if (autopick_idx >= 0 && !(autopick_list[autopick_idx].action.has(AutopickMethod::AUTODESTROY))) {
+        destroy = false;
+    }
+
+    if (!always_pickup) {
+        if (autopick_idx >= 0 && (autopick_list[autopick_idx].action.has(AutopickMethod::AUTODESTROY))) {
             destroy = true;
         }
     }

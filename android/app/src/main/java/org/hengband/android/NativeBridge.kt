@@ -85,6 +85,9 @@ object NativeBridge {
     external fun nativeSetAutoMultiplierMode(mode: Int)
 
     @JvmStatic
+    external fun nativeSetAutoLootEnabled(enabled: Boolean)
+
+    @JvmStatic
     external fun nativeGetState(): Int
 
     @JvmStatic

@@ -4,10 +4,14 @@
  */
 
 #include "main-android/main-android.h"
+#include "autopick/autopick-destroyer.h"
+#include "autopick/autopick-finder.h"
+#include "autopick/autopick-util.h"
 #include "core/asking-player.h"
 #include "core/game-play.h"
 #include "game-option/input-options.h"
 #include "game-option/runtime-arguments.h"
+#include "inventory/inventory-object.h"
 #include "inventory/inventory-slot-types.h"
 #include "io/files-util.h"
 #include "io/input-context.h"
@@ -17,6 +21,7 @@
 #include "monster-race/race-misc-flags.h"
 #include "monster/monster-timed-effects.h"
 #include "object/object-info.h"
+#include "object/object-mark-types.h"
 #include "object/tval-types.h"
 #include "player/digestion-processor.h"
 #include "player/player-status-flags.h"
@@ -144,6 +149,7 @@ struct AndroidFrontendState {
     std::atomic<bool> auto_combat_enabled{ false };
     std::atomic<bool> auto_combat_reset_requested{ false };
     std::atomic<bool> auto_explore_enabled{ true };
+    std::atomic<bool> auto_loot_enabled{ true };
     std::atomic<bool> auto_destroy_good_equip{ true };
     std::atomic<int> auto_destroy_sweep_mode{ 1 }; // 0=none, 1=sweep in dungeon, 2=sweep immediately
     std::atomic<int> auto_multiplier_mode{ static_cast<int>(hengband_android::AutoMultiplierMode::BURST_OR_STOP) };
@@ -171,6 +177,7 @@ struct AndroidFrontendState {
     std::unordered_set<int> auto_searched_spots;
     std::unordered_map<int, int> auto_rubble_tries;
     std::unordered_set<int> auto_skipped_rubble;
+    std::unordered_set<OBJECT_IDX> auto_ignored_o_idx;
     std::vector<GAME_TURN> auto_tile_last_seen;
     int auto_seen_h = 0;
     int auto_seen_w = 0;
@@ -377,6 +384,7 @@ void reset_auto_combat_runtime_state()
     g_state.auto_searched_spots.clear();
     g_state.auto_rubble_tries.clear();
     g_state.auto_skipped_rubble.clear();
+    g_state.auto_ignored_o_idx.clear();
     g_state.auto_tile_last_seen.clear();
     g_state.auto_seen_h = 0;
     g_state.auto_seen_w = 0;
@@ -1054,6 +1062,7 @@ void sync_auto_floor_state(const FloorType &floor)
     g_state.auto_searched_spots.clear();
     g_state.auto_rubble_tries.clear();
     g_state.auto_skipped_rubble.clear();
+    g_state.auto_ignored_o_idx.clear();
     g_state.auto_tile_last_seen.clear();
     g_state.auto_seen_h = 0;
     g_state.auto_seen_w = 0;
@@ -1558,6 +1567,159 @@ AutoExploreResult find_auto_quest_patrol_step(const FloorType &floor, const Pos2
     return {};
 }
 
+bool is_auto_pickup_target_item(const FloorType &floor, OBJECT_IDX o_idx)
+{
+    if (o_idx <= 0 || static_cast<size_t>(o_idx) >= floor.o_list.size()) {
+        return false;
+    }
+    if (g_state.auto_ignored_o_idx.contains(o_idx)) {
+        return false;
+    }
+
+    const auto &item_ptr = floor.o_list[o_idx];
+    if (!item_ptr || !item_ptr->is_valid()) {
+        return false;
+    }
+
+    auto *o_ptr = item_ptr.get();
+    if (!o_ptr->marked.has(OmType::FOUND)) {
+        return false;
+    }
+
+    // お金（ゴールド）はインベントリ枠を消費せず必ず拾えるので最優先で回収対象にする
+    if (o_ptr->bi_key.tval() == ItemKindType::GOLD) {
+        return true;
+    }
+
+    if (o_ptr->marked.has_any_of({ OmType::AUTODESTROY, OmType::NO_QUERY })) {
+        return false;
+    }
+
+    const int autopick_idx = find_autopick_list(p_ptr, o_ptr);
+    if (will_android_auto_destroy_item(p_ptr, o_ptr, autopick_idx)) {
+        return false;
+    }
+
+    if (autopick_idx >= 0) {
+        const auto &act = autopick_list[autopick_idx].action;
+        if (act.has(AutopickMethod::AUTODESTROY)) {
+            return false;
+        }
+        if (act.has(AutopickMethod::NOT_AUTOPICK) && !always_pickup) {
+            return false;
+        }
+    }
+
+    if (!always_pickup) {
+        if (autopick_idx < 0 || autopick_list[autopick_idx].action.has_none_of({ AutopickMethod::AUTOPICK, AutopickMethod::QUERY_AUTOPICK })) {
+            return false;
+        }
+    }
+
+    if (!check_store_item_to_inventory(p_ptr, o_ptr)) {
+        return false;
+    }
+
+    return true;
+}
+
+bool has_auto_pickup_loot(const FloorType &floor, const Pos2D &pos)
+{
+    const auto &grid = floor.get_grid(pos);
+    if (grid.o_idx_list.empty()) {
+        return false;
+    }
+    for (const auto o_idx : grid.o_idx_list) {
+        if (is_auto_pickup_target_item(floor, o_idx)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 発見済みのアイテム・お金を安全な経路（必要なら閉じた扉も開放）で積極的に拾いに行く
+// max_dist > 0 のときは近場のドロップ回収のみに限定する（討伐クエスト中の遠回り防止）
+AutoExploreResult find_auto_loot_step(const FloorType &floor, const Pos2D &p_pos, int max_dist)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    if (h <= 2 || w <= 2 || !floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return {};
+    }
+
+    const size_t total = static_cast<size_t>(h) * static_cast<size_t>(w);
+    std::vector<char> first_dir(total, '\0');
+    std::vector<int> first_door(total, 0);
+    std::vector<int> dist(total, -1);
+    const auto idx_of = [w](int y, int x) -> size_t {
+        return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    };
+
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    std::queue<Pos2D> q;
+    const size_t origin_idx = idx_of(p_pos.y, p_pos.x);
+    first_dir[origin_idx] = '5';
+    dist[origin_idx] = 0;
+    q.push(p_pos);
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const bool is_origin = (cur == p_pos);
+        const size_t cidx = idx_of(cur.y, cur.x);
+        const char root_dir = first_dir[cidx];
+        const int root_door = first_door[cidx];
+        const int cur_dist = dist[cidx];
+        if (max_dist > 0 && cur_dist >= max_dist) {
+            continue;
+        }
+
+        for (const auto &d : DIRS) {
+            const Pos2D npos(cur.y + d[0], cur.x + d[1]);
+            if (!floor.contains(npos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+                continue;
+            }
+
+            const size_t nidx = idx_of(npos.y, npos.x);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            const char step_dir = is_origin ? delta_to_dir_char(d[0], d[1]) : root_dir;
+            if (is_auto_passable_tile(floor, npos)) {
+                if (has_auto_pickup_loot(floor, npos)) {
+                    if (root_door != 0) {
+                        return { AutoExploreResult::Kind::OPEN_DOOR, step_dir, root_door };
+                    }
+                    return { AutoExploreResult::Kind::MOVE, step_dir, 0 };
+                }
+                first_dir[nidx] = step_dir;
+                first_door[nidx] = root_door;
+                dist[nidx] = cur_dist + 1;
+                q.push(npos);
+                continue;
+            }
+
+            const auto &ngrid = floor.get_grid(npos);
+            if ((ngrid.info & (CAVE_KNOWN | CAVE_MARK | CAVE_VIEW)) && ngrid.is_closed_door(true)) {
+                const int door_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_doors.contains(door_key)) {
+                    first_dir[nidx] = step_dir;
+                    first_door[nidx] = is_origin ? door_key : root_door;
+                    dist[nidx] = cur_dist + 1;
+                    q.push(npos);
+                }
+            }
+        }
+    }
+
+    return {};
+}
+
 std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_TURN now)
 {
     if (!floor.is_underground()) {
@@ -1584,8 +1746,29 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
     const bool is_special_floor = floor.is_special();
     const bool has_active_quest = is_combat_quest_active_on_floor(floor);
     const bool has_kill_quest = is_kill_quest_active_on_floor(floor);
+    const bool loot_enabled = g_state.auto_loot_enabled.load();
 
-    // フェーズ0（討伐クエスト階）: 階段出現・達成対象のモンスター（ワーグ／ボス／殲滅対象等）へ積極的に一直線に向かう
+    // フェーズ0a（アイテム・お金の積極回収）:
+    // 通常階では見えている最寄りのアイテム・お金を回収、討伐クエスト階では近場(14マス以内)のドロップを回収
+    if (loot_enabled) {
+        const int loot_range = has_kill_quest ? 14 : 0;
+        for (int retry = 0; retry < 8; ++retry) {
+            const auto res = find_auto_loot_step(floor, p_pos, loot_range);
+            if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+                return std::string(1, res.dir);
+            }
+            if (res.kind == AutoExploreResult::Kind::OPEN_DOOR && res.dir != '\0') {
+                std::string keys;
+                if (try_open_or_bash_door(floor, res.door_key, res.dir, keys)) {
+                    return keys;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    // フェーズ0b（討伐クエスト階）: 階段出現・達成対象のモンスター（ワーグ／ボス／殲滅対象等）へ積極的に一直線に向かう
     if (has_kill_quest) {
         for (int pass = 0; pass < 2; ++pass) {
             const bool allow_obstacles = (pass == 1);
@@ -2033,6 +2216,19 @@ std::string step_auto_combat()
     const auto p_pos = p_ptr->get_position();
     sync_auto_floor_state(floor);
     update_auto_seen_tiles(floor, p_pos, world.game_turn);
+
+    // 既に踏んだ（または足元に捨てた）のに拾われなかった非ゴールドアイテムは無限往復を防ぐため無視リストへ登録
+    if (floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        const auto &cur_grid = floor.get_grid(p_pos);
+        for (const auto o_idx : cur_grid.o_idx_list) {
+            if (o_idx > 0 && static_cast<size_t>(o_idx) < floor.o_list.size()) {
+                const auto &item_ptr = floor.o_list[o_idx];
+                if (item_ptr && item_ptr->is_valid() && item_ptr->bi_key.tval() != ItemKindType::GOLD) {
+                    g_state.auto_ignored_o_idx.insert(o_idx);
+                }
+            }
+        }
+    }
 
     const bool quest_active_now = is_combat_quest_active_on_floor(floor);
     if (!is_stairs_task && quest_active_now) {
@@ -2965,6 +3161,12 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoMulti
     JNIEnv * /*env*/, jclass /*clazz*/, jint mode)
 {
     g_state.auto_multiplier_mode.store(std::clamp(static_cast<int>(mode), 0, 2));
+}
+
+JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoLootEnabled(
+    JNIEnv * /*env*/, jclass /*clazz*/, jboolean jEnabled)
+{
+    g_state.auto_loot_enabled.store(jEnabled == JNI_TRUE);
 }
 
 JNIEXPORT jint JNICALL Java_org_hengband_android_NativeBridge_nativeGetState(
