@@ -25,6 +25,7 @@
 #include "system/angband.h"
 #include "system/dungeon/dungeon-definition.h"
 #include "system/dungeon/quest-definition.h"
+#include "system/dungeon/quest-list.h"
 #include "system/enums/terrain/terrain-characteristics.h"
 #include "system/floor/floor-info.h"
 #include "system/gamevalue.h"
@@ -168,6 +169,12 @@ struct AndroidFrontendState {
     std::unordered_set<int> auto_skipped_traps;
     std::unordered_map<int, int> auto_search_tries;
     std::unordered_set<int> auto_searched_spots;
+    std::vector<GAME_TURN> auto_tile_last_seen;
+    int auto_seen_h = 0;
+    int auto_seen_w = 0;
+    GAME_TURN auto_patrol_epoch = -1;
+    int auto_patrol_sweeps = 0;
+    bool auto_started_in_active_quest = false;
 
     pthread_t game_thread{};
     bool game_thread_started = false;
@@ -366,6 +373,12 @@ void reset_auto_combat_runtime_state()
     g_state.auto_skipped_traps.clear();
     g_state.auto_search_tries.clear();
     g_state.auto_searched_spots.clear();
+    g_state.auto_tile_last_seen.clear();
+    g_state.auto_seen_h = 0;
+    g_state.auto_seen_w = 0;
+    g_state.auto_patrol_epoch = -1;
+    g_state.auto_patrol_sweeps = 0;
+    g_state.auto_started_in_active_quest = false;
 }
 
 void stop_auto_combat(std::string_view reason, bool on_game_thread)
@@ -979,10 +992,282 @@ AutoExploreResult find_auto_dead_end_search_step(const FloorType &floor, const P
     return {};
 }
 
-std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
+void sync_auto_floor_state(const FloorType &floor)
+{
+    if (floor.generated_turn == g_state.auto_explore_floor_turn) {
+        return;
+    }
+    g_state.auto_explore_floor_turn = floor.generated_turn;
+    g_state.auto_door_tries.clear();
+    g_state.auto_skipped_doors.clear();
+    g_state.auto_trap_tries.clear();
+    g_state.auto_skipped_traps.clear();
+    g_state.auto_search_tries.clear();
+    g_state.auto_searched_spots.clear();
+    g_state.auto_tile_last_seen.clear();
+    g_state.auto_seen_h = 0;
+    g_state.auto_seen_w = 0;
+    g_state.auto_patrol_epoch = -1;
+    g_state.auto_patrol_sweeps = 0;
+    g_state.auto_started_in_active_quest = false;
+}
+
+bool is_combat_quest_active_on_floor(const FloorType &floor)
+{
+    const auto qid = floor.get_quest_id();
+    if (qid == QuestId::NONE) {
+        return false;
+    }
+    const auto &quest = QuestList::get_instance().get_quest(qid);
+    if (quest.status != QuestStatusType::TAKEN) {
+        return false;
+    }
+    return quest.type != QuestKindType::FIND_EXIT;
+}
+
+void update_auto_seen_tiles(const FloorType &floor, const Pos2D &p_pos, GAME_TURN now)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    if (h <= 2 || w <= 2) {
+        return;
+    }
+
+    const size_t total = static_cast<size_t>(h) * static_cast<size_t>(w);
+    if (g_state.auto_seen_h != h || g_state.auto_seen_w != w || g_state.auto_tile_last_seen.size() != total) {
+        g_state.auto_tile_last_seen.assign(total, -1);
+        g_state.auto_seen_h = h;
+        g_state.auto_seen_w = w;
+    }
+
+    for (int y = 1; y < h - 1; ++y) {
+        const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 1; x < w - 1; ++x) {
+            const auto &g = floor.get_grid({ y, x });
+            if ((g.info & CAVE_VIEW) && (g.info & (CAVE_LITE | CAVE_GLOW | CAVE_MNLT)) && !(g.info & CAVE_MNDK)) {
+                g_state.auto_tile_last_seen[row_off + static_cast<size_t>(x)] = now;
+            }
+        }
+    }
+
+    if (floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        g_state.auto_tile_last_seen[static_cast<size_t>(p_pos.y) * static_cast<size_t>(w) + static_cast<size_t>(p_pos.x)] = now;
+    }
+}
+
+// アクティブなクエスト階で、テレパシー／感知等で既に居場所が見えている敵へ直接向かう
+AutoExploreResult find_auto_detected_enemy_step(const FloorType &floor, const Pos2D &p_pos)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    if (h <= 2 || w <= 2 || !floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return {};
+    }
+
+    const auto mult_mode = static_cast<hengband_android::AutoMultiplierMode>(g_state.auto_multiplier_mode.load());
+    const bool skip_distant_mult = (mult_mode == hengband_android::AutoMultiplierMode::IGNORE_DISTANT);
+
+    const size_t total = static_cast<size_t>(h) * static_cast<size_t>(w);
+    std::vector<char> first_dir(total, '\0');
+    std::vector<int> first_door(total, 0);
+    const auto idx_of = [w](int y, int x) -> size_t {
+        return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    };
+
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    std::queue<Pos2D> q;
+    first_dir[idx_of(p_pos.y, p_pos.x)] = '5';
+    q.push(p_pos);
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const bool is_origin = (cur == p_pos);
+        const size_t cidx = idx_of(cur.y, cur.x);
+        const char root_dir = first_dir[cidx];
+        const int root_door = first_door[cidx];
+
+        for (const auto &d : DIRS) {
+            const Pos2D npos(cur.y + d[0], cur.x + d[1]);
+            if (!floor.contains(npos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+                continue;
+            }
+
+            const size_t nidx = idx_of(npos.y, npos.x);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            const auto &ngrid = floor.get_grid(npos);
+            const char step_dir = is_origin ? delta_to_dir_char(d[0], d[1]) : root_dir;
+
+            if (ngrid.has_monster()) {
+                const auto &m = floor.m_list[ngrid.m_idx];
+                if (m.is_valid() && m.ml && m.is_hostile() && !m.is_riding() && !m.is_mimicry()) {
+                    if (!skip_distant_mult || !is_multiplier_monster(m)) {
+                        if (root_door != 0) {
+                            return { AutoExploreResult::Kind::OPEN_DOOR, step_dir, root_door };
+                        }
+                        return { AutoExploreResult::Kind::MOVE, step_dir, 0 };
+                    }
+                }
+                continue;
+            }
+
+            if (is_auto_passable_tile(floor, npos)) {
+                first_dir[nidx] = step_dir;
+                first_door[nidx] = root_door;
+                q.push(npos);
+                continue;
+            }
+
+            if ((ngrid.info & (CAVE_KNOWN | CAVE_MARK | CAVE_VIEW)) && ngrid.is_closed_door(true)) {
+                const int door_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_doors.contains(door_key)) {
+                    first_dir[nidx] = step_dir;
+                    first_door[nidx] = is_origin ? door_key : root_door;
+                    q.push(npos);
+                }
+            }
+        }
+    }
+
+    return {};
+}
+
+// アクティブなクエスト階で、周囲が既知でも残っている未開放の閉じた扉を開けに行く
+AutoExploreResult find_auto_any_closed_door_step(const FloorType &floor, const Pos2D &p_pos)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    if (h <= 2 || w <= 2 || !floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return {};
+    }
+
+    std::vector<char> first_dir(static_cast<size_t>(h) * static_cast<size_t>(w), '\0');
+    const auto idx_of = [w](int y, int x) -> size_t {
+        return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    };
+
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    std::queue<Pos2D> q;
+    first_dir[idx_of(p_pos.y, p_pos.x)] = '5';
+    q.push(p_pos);
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const bool is_origin = (cur == p_pos);
+        const char root_dir = first_dir[idx_of(cur.y, cur.x)];
+
+        for (const auto &d : DIRS) {
+            const Pos2D npos(cur.y + d[0], cur.x + d[1]);
+            if (!floor.contains(npos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+                continue;
+            }
+
+            const auto &ngrid = floor.get_grid(npos);
+            if ((ngrid.info & (CAVE_KNOWN | CAVE_MARK | CAVE_VIEW)) && ngrid.is_closed_door(true)) {
+                const int door_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_doors.contains(door_key)) {
+                    if (is_origin) {
+                        return {
+                            AutoExploreResult::Kind::OPEN_DOOR,
+                            delta_to_dir_char(npos.y - p_pos.y, npos.x - p_pos.x),
+                            door_key
+                        };
+                    }
+                    return { AutoExploreResult::Kind::MOVE, root_dir, door_key };
+                }
+                continue;
+            }
+
+            const size_t nidx = idx_of(npos.y, npos.x);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            if (is_auto_passable_tile(floor, npos)) {
+                first_dir[nidx] = is_origin ? delta_to_dir_char(d[0], d[1]) : root_dir;
+                q.push(npos);
+            }
+        }
+    }
+
+    return {};
+}
+
+// アクティブなクエスト階で、今回の巡回エポック以降まだ視認していない部屋・通路を巡回する
+AutoExploreResult find_auto_quest_patrol_step(const FloorType &floor, const Pos2D &p_pos, GAME_TURN epoch)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    const size_t total = static_cast<size_t>(h) * static_cast<size_t>(w);
+    if (h <= 2 || w <= 2 || !floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)
+        || g_state.auto_tile_last_seen.size() != total) {
+        return {};
+    }
+
+    std::vector<char> first_dir(total, '\0');
+    const auto idx_of = [w](int y, int x) -> size_t {
+        return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    };
+
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    std::queue<Pos2D> q;
+    first_dir[idx_of(p_pos.y, p_pos.x)] = '5';
+    q.push(p_pos);
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const bool is_origin = (cur == p_pos);
+        const char root_dir = first_dir[idx_of(cur.y, cur.x)];
+
+        for (const auto &d : DIRS) {
+            const Pos2D npos(cur.y + d[0], cur.x + d[1]);
+            if (!floor.contains(npos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+                continue;
+            }
+
+            const size_t nidx = idx_of(npos.y, npos.x);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            if (!is_auto_passable_tile(floor, npos)) {
+                continue;
+            }
+
+            const char step_dir = is_origin ? delta_to_dir_char(d[0], d[1]) : root_dir;
+            if (g_state.auto_tile_last_seen[nidx] < epoch) {
+                return { AutoExploreResult::Kind::MOVE, step_dir, 0 };
+            }
+
+            first_dir[nidx] = step_dir;
+            q.push(npos);
+        }
+    }
+
+    return {};
+}
+
+std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_TURN now)
 {
     if (!floor.is_underground()) {
-        stop_auto_combat("町や地上では自動探索できません（ダンジョン内で使用してください）", true);
+        stop_auto_combat("町や地上では自動探索できません（ダンジョン内で使用）", true);
         return {};
     }
 
@@ -1000,15 +1285,7 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
         return {};
     }
 
-    if (floor.generated_turn != g_state.auto_explore_floor_turn) {
-        g_state.auto_explore_floor_turn = floor.generated_turn;
-        g_state.auto_door_tries.clear();
-        g_state.auto_skipped_doors.clear();
-        g_state.auto_trap_tries.clear();
-        g_state.auto_skipped_traps.clear();
-        g_state.auto_search_tries.clear();
-        g_state.auto_searched_spots.clear();
-    }
+    sync_auto_floor_state(floor);
 
     // フェーズ1: 通常の未探索フロンティア＆閉じた扉（開錠失敗・ジャム扉は体当たりで突破）
     for (int retry = 0; retry < 8; ++retry) {
@@ -1024,7 +1301,7 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
             continue;
         }
         if (res.kind == AutoExploreResult::Kind::DARK_BLOCKED) {
-            stop_auto_combat("明かりがないため自動探索を停止しました（光源を確認してください）", true);
+            stop_auto_combat("明かりがないため自動探索を停止しました（光源を確認）", true);
             return {};
         }
         break;
@@ -1050,11 +1327,84 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
     }
 
     const bool is_special_floor = floor.is_special();
-    const bool has_active_quest = (floor.get_quest_id() != QuestId::NONE);
+    const bool has_active_quest = is_combat_quest_active_on_floor(floor);
     const bool is_deepest_floor = floor.is_underground() && !is_special_floor && (floor.dun_level >= floor.get_dungeon_definition().maxdepth);
     const bool down_stairs_expected = !is_special_floor && !has_active_quest && !is_deepest_floor;
 
-    // フェーズ3: 通常階で下り階段がまだ見つかっていない場合（またはランダムクエスト階でボス探索中）、行き止まり通路の先端で隠し扉を探索 (s)
+    // フェーズ3（アクティブなクエスト階）: クエスト達成まで残存敵・未開放扉・行き止まり・未視認エリアを巡回探索
+    if (has_active_quest) {
+        // 3a: テレパシー／感知等で遠方に居場所が分かっている敵がいれば一直線へ向かう
+        for (int retry = 0; retry < 8; ++retry) {
+            const auto res = find_auto_detected_enemy_step(floor, p_pos);
+            if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+                return std::string(1, res.dir);
+            }
+            if (res.kind == AutoExploreResult::Kind::OPEN_DOOR && res.dir != '\0') {
+                std::string keys;
+                if (try_open_or_bash_door(floor, res.door_key, res.dir, keys)) {
+                    return keys;
+                }
+                continue;
+            }
+            break;
+        }
+
+        // 3b: 周囲が既知でもまだ閉じたままの扉をすべて開ける
+        for (int retry = 0; retry < 8; ++retry) {
+            const auto res = find_auto_any_closed_door_step(floor, p_pos);
+            if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+                return std::string(1, res.dir);
+            }
+            if (res.kind == AutoExploreResult::Kind::OPEN_DOOR && res.dir != '\0') {
+                std::string keys;
+                if (try_open_or_bash_door(floor, res.door_key, res.dir, keys)) {
+                    return keys;
+                }
+                continue;
+            }
+            break;
+        }
+
+        // 3c: 行き止まり通路の隠し扉を探索 (s)
+        for (int retry = 0; retry < 6; ++retry) {
+            const auto res = find_auto_dead_end_search_step(floor, p_pos);
+            if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+                return std::string(1, res.dir);
+            }
+            if (res.kind == AutoExploreResult::Kind::SEARCH_HERE) {
+                const int tries = ++g_state.auto_search_tries[res.door_key];
+                if (tries > 4) {
+                    g_state.auto_searched_spots.insert(res.door_key);
+                    continue;
+                }
+                return "s";
+            }
+            break;
+        }
+
+        // 3d: 既知フロア内を最大2周巡回して、移動・テレポートしたクエスト敵やボスを捜索
+        if (g_state.auto_patrol_epoch < 0) {
+            g_state.auto_patrol_epoch = now;
+        }
+        auto patrol = find_auto_quest_patrol_step(floor, p_pos, g_state.auto_patrol_epoch);
+        if (patrol.kind == AutoExploreResult::Kind::MOVE && patrol.dir != '\0') {
+            return std::string(1, patrol.dir);
+        }
+
+        ++g_state.auto_patrol_sweeps;
+        if (g_state.auto_patrol_sweeps < 2) {
+            g_state.auto_patrol_epoch = now;
+            patrol = find_auto_quest_patrol_step(floor, p_pos, g_state.auto_patrol_epoch);
+            if (patrol.kind == AutoExploreResult::Kind::MOVE && patrol.dir != '\0') {
+                return std::string(1, patrol.dir);
+            }
+        }
+
+        stop_auto_combat("クエスト敵が見つかりません（隠し扉(s)や瓦礫を確認）", true);
+        return {};
+    }
+
+    // フェーズ3（通常階）: 下り階段がまだ見つかっていない場合、行き止まり通路の先端で隠し扉を探索 (s)
     if (!has_discovered_down_stairs(floor) && !is_special_floor && !is_deepest_floor) {
         for (int retry = 0; retry < 6; ++retry) {
             const auto res = find_auto_dead_end_search_step(floor, p_pos);
@@ -1074,15 +1424,13 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
     }
 
     if (has_discovered_down_stairs(floor)) {
-        stop_auto_combat("この階の探索が完了しました！（↓下階段 で移動できます）", true);
+        stop_auto_combat("探索完了！（↓下階段 で移動できます）", true);
     } else if (is_special_floor) {
-        stop_auto_combat("クエスト／特殊階の探索が完了しました！（↑上階段 で戻れます）", true);
-    } else if (has_active_quest) {
-        stop_auto_combat("クエスト階の探索が完了しました（ボス撃破後に下り階段が出現します）", true);
+        stop_auto_combat("特殊階の探索完了！（↑上階段 で戻れます）", true);
     } else if (is_deepest_floor) {
-        stop_auto_combat("このダンジョン最深階の探索が完了しました！（↑上階段 で戻れます）", true);
+        stop_auto_combat("最深階の探索完了！（↑上階段 で戻れます）", true);
     } else if (down_stairs_expected) {
-        stop_auto_combat("到達可能な範囲を探索しました（下り階段は未発見：部屋の壁の隠し扉(s)や瓦礫の掘削をご確認ください）", true);
+        stop_auto_combat("到達範囲を探索完了（下り階段未発見：隠し扉(s)や瓦礫を確認）", true);
     } else {
         stop_auto_combat("この階の探索が完了しました！", true);
     }
@@ -1197,15 +1545,7 @@ std::string step_auto_stairs(const FloorType &floor, const Pos2D &p_pos, bool go
         return {};
     }
 
-    if (floor.generated_turn != g_state.auto_explore_floor_turn) {
-        g_state.auto_explore_floor_turn = floor.generated_turn;
-        g_state.auto_door_tries.clear();
-        g_state.auto_skipped_doors.clear();
-        g_state.auto_trap_tries.clear();
-        g_state.auto_skipped_traps.clear();
-        g_state.auto_search_tries.clear();
-        g_state.auto_searched_spots.clear();
-    }
+    sync_auto_floor_state(floor);
 
     for (int retry = 0; retry < 8; ++retry) {
         const auto res = find_auto_stairs_step(floor, p_pos, go_up);
@@ -1223,15 +1563,15 @@ std::string step_auto_stairs(const FloorType &floor, const Pos2D &p_pos, bool go
     }
 
     if (go_up) {
-        stop_auto_combat("見つかっている上り階段が見つかりません", true);
+        stop_auto_combat("発見済みの上り階段が見つかりません", true);
     } else if (floor.is_special()) {
         stop_auto_combat("このクエスト／特殊階には下り階段がありません", true);
-    } else if (floor.get_quest_id() != QuestId::NONE) {
-        stop_auto_combat("クエスト達成（ボス撃破）まで下り階段は出現しません", true);
+    } else if (is_combat_quest_active_on_floor(floor)) {
+        stop_auto_combat("クエスト達成（ボス撃破）後に下り階段が出現します", true);
     } else if (floor.is_underground() && floor.dun_level >= floor.get_dungeon_definition().maxdepth) {
         stop_auto_combat("このダンジョンの最深階のため下り階段はありません", true);
     } else {
-        stop_auto_combat("見つかっている下り階段が見つかりません", true);
+        stop_auto_combat("発見済みの下り階段が見つかりません", true);
     }
     return {};
 }
@@ -1335,6 +1675,13 @@ std::string step_auto_combat()
 
     const auto &floor = *p_ptr->current_floor_ptr;
     const auto p_pos = p_ptr->get_position();
+    sync_auto_floor_state(floor);
+    update_auto_seen_tiles(floor, p_pos, world.game_turn);
+
+    const bool quest_active_now = is_combat_quest_active_on_floor(floor);
+    if (!is_stairs_task && quest_active_now) {
+        g_state.auto_started_in_active_quest = true;
+    }
 
     // 階段移動モードで既に目的の階段上にいる場合は即完了
     if (is_stairs_task) {
@@ -1445,12 +1792,26 @@ std::string step_auto_combat()
         if (is_stairs_task) {
             return step_auto_stairs(floor, p_pos, task == hengband_android::AutoTask::STAIRS_UP);
         }
+        if (g_state.auto_started_in_active_quest && !quest_active_now) {
+            if (has_discovered_down_stairs(floor)) {
+                stop_auto_combat("クエスト達成！（↓下階段 で進めます）", true);
+            } else if (floor.is_special()) {
+                stop_auto_combat("クエスト達成！（↑上階段 で戻れます）", true);
+            } else {
+                stop_auto_combat("クエスト達成！", true);
+            }
+            return {};
+        }
         if (g_state.auto_explore_enabled.load()) {
-            return step_auto_explore(floor, p_pos);
+            return step_auto_explore(floor, p_pos, world.game_turn);
         }
         stop_auto_combat("周囲に敵がいないため自動戦闘を終了しました", true);
         return {};
     }
+
+    // 敵との戦闘が発生したらクエスト巡回カウントをリセットし、残りの敵探索を継続できるようにする
+    g_state.auto_patrol_sweeps = 0;
+    g_state.auto_patrol_epoch = -1;
 
     const auto style = static_cast<hengband_android::AutoCombatStyle>(g_state.auto_combat_style.load());
     const bool is_afraid = p_ptr->effects()->fear().is_active();

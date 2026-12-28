@@ -35,6 +35,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     private lateinit var terminalView: TerminalView
     private lateinit var statusOverlay: TextView
+    private lateinit var autoBannerView: TextView
     private lateinit var quickBarScroll: HorizontalScrollView
     private lateinit var padContainer: LinearLayout
     private lateinit var numpadContainer: LinearLayout
@@ -50,7 +51,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var activeRepeatRunnable: Runnable? = null
     private var activeRepeatButton: Button? = null
     private var activeRepeatNormalBgHex: String = "#1D2633"
-    private var autoStatusToast: Toast? = null
+    private var hideAutoBannerRunnable: Runnable? = null
 
     private var extractedLibDir: File? = null
     private var runModeActive = false
@@ -142,6 +143,31 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+        )
+
+        // 通知バナー（Android Toast の2行見切れを防ぎ、複数行で全文表示・タップで即消去）
+        autoBannerView = TextView(this).apply {
+            setTextColor(Color.parseColor("#F8FAFC"))
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 4
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = makeRoundedBg("#EB161B22", "#F0C674", 10)
+            elevation = dp(6).toFloat()
+            visibility = View.GONE
+            setOnClickListener { hideAutoBanner() }
+        }
+        centerFrame.addView(
+            autoBannerView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                setMargins(dp(8), dp(8), dp(8), dp(8))
+            }
         )
 
         root.addView(
@@ -790,11 +816,29 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
     }
 
+    private fun hideAutoBanner() {
+        hideAutoBannerRunnable?.let { repeatHandler.removeCallbacks(it) }
+        hideAutoBannerRunnable = null
+        if (::autoBannerView.isInitialized) {
+            autoBannerView.visibility = View.GONE
+        }
+    }
+
     private fun showAutoToast(message: String) {
         if (message.isBlank()) return
-        autoStatusToast?.cancel()
-        autoStatusToast = Toast.makeText(this, message, Toast.LENGTH_SHORT)
-        autoStatusToast?.show()
+        if (!::autoBannerView.isInitialized) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            return
+        }
+        hideAutoBannerRunnable?.let { repeatHandler.removeCallbacks(it) }
+        autoBannerView.text = message
+        autoBannerView.visibility = View.VISIBLE
+        val hideRunnable = Runnable {
+            autoBannerView.visibility = View.GONE
+            hideAutoBannerRunnable = null
+        }
+        hideAutoBannerRunnable = hideRunnable
+        repeatHandler.postDelayed(hideRunnable, 4500L)
     }
 
     private fun applyPadSize() {
@@ -1373,7 +1417,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             【オート探索＆自動戦闘（AUTO）】
             ・上部の「AUTO」またはクイックバーの「⚡ オート探索」を押すと、ダンジョン内の未探索エリアと閉じた扉を自動で探索し、敵を見つけたら自動で戦闘します。
             ・クイックバーの「↑上階段」「↓下階段」（または Menu）を押すと、発見済みの最寄り上り階段(<)／下り階段(>)まで自動で安全移動します（到着後は手動で < / > を押して移動）。
-            ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（階段移動は手動で安全に行えます）。
+            ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（クエスト階ではクエスト達成までフロア内を巡回して探索を続けます）。
             ・増殖する敵（シラミ・スライム・カビ等）は標準で最優先で速攻処理し、3体以上になったらジリ貧になる前に自動停止します（設定から発見即停止／スルーにも変更可）。
             ・以下の条件で自動的に安全停止します:
               1. HPが設定ライン（初期値 60%）以下になった時
@@ -1415,7 +1459,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     override fun onGameLog(message: String) {
         if (message.isBlank()) return
         runOnUiThread {
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            showAutoToast(message)
         }
     }
 
@@ -1555,6 +1599,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     override fun onDestroy() {
         stopKeyRepeat()
+        hideAutoBanner()
         if (isFinishing) {
             NativeBridge.nativeRequestShutdown()
         }
