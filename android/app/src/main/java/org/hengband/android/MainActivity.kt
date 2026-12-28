@@ -60,6 +60,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var padSizeMode = 1 // 0 = small, 1 = normal (large & comfy), 2 = extra large
     private var repeatSpeedMode = 1 // 0 = slow, 1 = normal, 2 = fast
     private var autoExploreEnabled = true
+    private var autoDestroyGoodEquip = true
     private var autoCombatStyle = NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE
     private var autoCombatHpPct = 60
     private var autoCombatSpeedMode = 1 // 0 = slow (180ms), 1 = normal (95ms), 2 = fast (45ms)
@@ -77,6 +78,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         padSizeMode = prefs.getInt("pad_size", 1).coerceIn(0, 2)
         repeatSpeedMode = prefs.getInt("repeat_speed", 1).coerceIn(0, 2)
         autoExploreEnabled = prefs.getBoolean("auto_explore", true)
+        autoDestroyGoodEquip = prefs.getBoolean("auto_destroy_good_equip", true)
         autoCombatStyle = prefs.getInt("auto_style", NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE).coerceIn(0, 2)
         autoCombatHpPct = prefs.getInt("auto_hp_pct", 60).coerceIn(10, 95)
         autoCombatSpeedMode = prefs.getInt("auto_speed", 1).coerceIn(0, 2)
@@ -687,6 +689,10 @@ class MainActivity : Activity(), NativeBridge.Callback {
             delayMs = getAutoCombatDelayMs(),
             rangedMacro = autoCombatRangedMacro
         )
+        NativeBridge.nativeSetAutoDestroyGoodEquip(
+            enabled = autoDestroyGoodEquip,
+            sweepNow = false
+        )
     }
 
     private fun toggleAutoCombat() {
@@ -1108,12 +1114,14 @@ class MainActivity : Activity(), NativeBridge.Callback {
             2 -> "速い (45ms)"
             else -> "標準 (95ms)"
         }
+        val destroyLabel = if (autoDestroyGoodEquip) "ON（自動破壊する）" else "OFF"
         val macroPreview = if (autoCombatRangedMacro.isBlank()) "未設定" else autoCombatRangedMacro
         val items = arrayOf(
             "動作モード: $modeLabel",
             "戦闘スタイル: $styleLabel",
             "HP 停止ライン: ${autoCombatHpPct}% 以下で自動停止",
             "オート速度: $speedLabel",
+            "武器防具の上質以下を自動破壊: $destroyLabel",
             "遠距離マクロ設定: $macroPreview"
         )
 
@@ -1125,10 +1133,42 @@ class MainActivity : Activity(), NativeBridge.Callback {
                     1 -> showAutoCombatStyleDialog()
                     2 -> showAutoCombatHpDialog()
                     3 -> showAutoCombatSpeedDialog()
-                    4 -> showAutoCombatMacroDialog()
+                    4 -> showAutoDestroyGoodEquipDialog()
+                    5 -> showAutoCombatMacroDialog()
                 }
             }
             .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    private fun showAutoDestroyGoodEquipDialog() {
+        val choices = arrayOf(
+            "ON（上質・並・壊れ・呪いの武器防具を自動破壊）",
+            "OFF（自動破壊しない）"
+        )
+        val currentIdx = if (autoDestroyGoodEquip) 0 else 1
+        AlertDialog.Builder(this)
+            .setTitle("武器防具の上質以下を自動破壊")
+            .setSingleChoiceItems(choices, currentIdx) { dialog, which ->
+                autoDestroyGoodEquip = (which == 0)
+                prefs.edit().putBoolean("auto_destroy_good_equip", autoDestroyGoodEquip).apply()
+                NativeBridge.nativeSetAutoDestroyGoodEquip(
+                    enabled = autoDestroyGoodEquip,
+                    sweepNow = autoDestroyGoodEquip
+                )
+                showAutoToast(
+                    if (autoDestroyGoodEquip) "武器防具の上質以下を自動破壊 ON（次の行動時に整理します）"
+                    else "武器防具の上質以下を自動破壊 OFF"
+                )
+                dialog.dismiss()
+            }
+            .setNeutralButton("今すぐ所持品を整理") { _, _ ->
+                autoDestroyGoodEquip = true
+                prefs.edit().putBoolean("auto_destroy_good_equip", true).apply()
+                NativeBridge.nativeSetAutoDestroyGoodEquip(enabled = true, sweepNow = true)
+                showAutoToast("次の行動時に上質以下の武器防具を一括破壊します")
+            }
+            .setNegativeButton("戻る") { _, _ -> showAutoCombatSettingsDialog() }
             .show()
     }
 
@@ -1250,6 +1290,11 @@ class MainActivity : Activity(), NativeBridge.Callback {
               2. 空腹・持ち物満杯・盲目／混乱／幻覚・明かり切れの時
               3. 確認プロンプトが出た時・手動でキー／パッドを押した時
             ・「AUTO」ボタンを長押し、または「Menu → オート設定」から「自動探索＋自動戦闘 / 自動戦闘のみ」切替・戦闘スタイル・HPライン・速度を変更できます。
+
+            【武器防具の自動破壊（初期設定 ON）】
+            ・鑑定済みまたは簡易鑑定済みの「上質以下（上質・並・壊れ・呪い）」の武器・防具を自動で破壊します。
+            ・装備中・未鑑定・高級（エゴ）・特別（アーティファクト）・レア装備（ドラゴン・スケールメイル等）・!k 銘入り品・矢弾や消耗品は保護されます。
+            ・「Menu → オート設定 → 武器防具の上質以下を自動破壊」から ON/OFF 切替できます。
 
             【基本操作】
             ・左下の8方向パッドはタップで1歩、押しっぱなしで連続移動します（メニューから速度・サイズ変更可）。

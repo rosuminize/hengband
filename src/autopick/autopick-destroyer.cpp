@@ -9,6 +9,7 @@
 #include "flavor/flavor-describer.h"
 #include "game-option/auto-destruction-options.h"
 #include "game-option/input-options.h"
+#include "object-enchant/item-feeling.h"
 #include "object-enchant/object-ego.h"
 #include "object-hook/hook-expendable.h"
 #include "object-hook/hook-weapon.h"
@@ -28,6 +29,61 @@
 #include "util/string-processor.h"
 #include "view/display-messages.h"
 #include <fmt/format.h>
+#ifdef __ANDROID__
+#include "main-android/main-android.h"
+#endif
+
+#ifdef __ANDROID__
+namespace {
+
+bool is_android_good_or_lower_equip(ItemEntity *o_ptr)
+{
+    if (o_ptr == nullptr || !o_ptr->is_valid()) {
+        return false;
+    }
+
+    // 武器・防具のみ対象（矢弾・指輪・アミュレット・光源・消耗品等は対象外）
+    if (!o_ptr->is_weapon() && !o_ptr->is_protector()) {
+        return false;
+    }
+
+    // !k / !* の破壊防止銘があるアイテムは保護する
+    if (o_ptr->inscription && (o_ptr->inscription->find("!k") != std::string::npos || o_ptr->inscription->find("!*") != std::string::npos)) {
+        return false;
+    }
+
+    // レアベース装備（ドラゴン・スケールメイル、エルフのクローク、カオス・ブレード等）は保護する
+    if (o_ptr->is_rare()) {
+        return false;
+    }
+
+    if (!can_player_destroy_object(o_ptr)) {
+        return false;
+    }
+
+    if (o_ptr->is_known()) {
+        // 鑑定済み: アーティファクト・エゴ・鍛冶強化品以外の通常品（上質・並・呪い・壊れ）を破壊
+        return o_ptr->is_nameless();
+    }
+
+    if (o_ptr->has_identification_flag(IdentificationFlag::SENSE)) {
+        // 簡易鑑定済み: 上質・並・壊れている・呪われているを破壊（高級/特別/呪われていない等は保護）
+        switch (o_ptr->feeling) {
+        case FEEL_GOOD:
+        case FEEL_AVERAGE:
+        case FEEL_BROKEN:
+        case FEEL_CURSED:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    return false;
+}
+
+} // namespace
+#endif
 
 /*!
  * @brief クラス依存のアイテム破壊を調べる
@@ -141,6 +197,14 @@ void auto_destroy_item(PlayerType *player_ptr, ItemEntity *o_ptr, int autopick_i
             destroy = true;
         }
     }
+
+#ifdef __ANDROID__
+    if (!destroy && hengband_android::is_android_auto_destroy_good_equip_enabled() && is_android_good_or_lower_equip(o_ptr)) {
+        if (autopick_idx < 0 || autopick_list[autopick_idx].action.has_none_of({ AutopickMethod::AUTOPICK, AutopickMethod::QUERY_AUTOPICK })) {
+            destroy = true;
+        }
+    }
+#endif
 
     if (!destroy) {
         return;

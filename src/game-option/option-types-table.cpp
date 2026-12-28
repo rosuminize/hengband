@@ -307,9 +307,15 @@ const std::vector<GameOption> option_info = validate_option_info({
     /*** Easy Object Auto-Destroyer ***/
     { &destroy_items, false, GameOptionType::DESTROY_ITEMS, "destroy_items", _("アイテムの簡易自動破壊を使用する", "Use easy auto-destroyer"), GameOptionPage::AUTODESTROY },
 
+#ifdef __ANDROID__
+    { &destroy_feeling, true, GameOptionType::DESTROY_FEELING, "destroy_feeling", _("簡易鑑定したとき自動破壊を適用する", "Apply auto-destroy as sense feeling"), GameOptionPage::AUTODESTROY },
+
+    { &destroy_identify, true, GameOptionType::DESTROY_IDENTIFY, "destroy_identify", _("鑑定したとき自動破壊を適用する", "Apply auto-destroy as identify an item"), GameOptionPage::AUTODESTROY },
+#else
     { &destroy_feeling, false, GameOptionType::DESTROY_FEELING, "destroy_feeling", _("簡易鑑定したとき自動破壊を適用する", "Apply auto-destroy as sense feeling"), GameOptionPage::AUTODESTROY },
 
     { &destroy_identify, false, GameOptionType::DESTROY_IDENTIFY, "destroy_identify", _("鑑定したとき自動破壊を適用する", "Apply auto-destroy as identify an item"), GameOptionPage::AUTODESTROY },
+#endif
 
     { &leave_worth, true, GameOptionType::LEAVE_WORTH, "leave_worth", _("価値があるアイテムは壊さない", "Auto-destroyer leaves known worthy items"), GameOptionPage::AUTODESTROY },
 

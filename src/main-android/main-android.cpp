@@ -139,6 +139,8 @@ struct AndroidFrontendState {
     std::atomic<bool> auto_combat_enabled{ false };
     std::atomic<bool> auto_combat_reset_requested{ false };
     std::atomic<bool> auto_explore_enabled{ true };
+    std::atomic<bool> auto_destroy_good_equip{ true };
+    std::atomic<int> auto_destroy_sweep_mode{ 1 }; // 0=none, 1=sweep in dungeon, 2=sweep immediately
     std::atomic<int> auto_combat_style{ static_cast<int>(hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) };
     std::atomic<int> auto_combat_hp_pct{ 60 };
     std::atomic<int> auto_combat_delay_ms{ 95 };
@@ -1647,6 +1649,23 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeConfigureAut
     }
 }
 
+JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoDestroyGoodEquip(
+    JNIEnv * /*env*/, jclass /*clazz*/, jboolean jEnabled, jboolean jSweepNow)
+{
+    const bool enable = (jEnabled == JNI_TRUE);
+    g_state.auto_destroy_good_equip.store(enable);
+    if (enable) {
+        if (jSweepNow == JNI_TRUE) {
+            g_state.auto_destroy_sweep_mode.store(2);
+        } else {
+            int expected = 0;
+            g_state.auto_destroy_sweep_mode.compare_exchange_strong(expected, 1);
+        }
+    } else {
+        g_state.auto_destroy_sweep_mode.store(0);
+    }
+}
+
 JNIEXPORT jint JNICALL Java_org_hengband_android_NativeBridge_nativeGetState(
     JNIEnv * /*env*/, jclass /*clazz*/)
 {
@@ -1706,3 +1725,26 @@ JNIEXPORT jboolean JNICALL Java_org_hengband_android_NativeBridge_nativeCopyTerm
 }
 
 } // extern "C"
+
+namespace hengband_android {
+
+bool is_android_auto_destroy_good_equip_enabled()
+{
+    return g_state.auto_destroy_good_equip.load();
+}
+
+bool consume_android_auto_destroy_sweep_request(bool in_dungeon)
+{
+    int mode = g_state.auto_destroy_sweep_mode.load();
+    while (mode != 0) {
+        if (mode == 1 && !in_dungeon) {
+            return false;
+        }
+        if (g_state.auto_destroy_sweep_mode.compare_exchange_weak(mode, 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace hengband_android

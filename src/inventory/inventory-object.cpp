@@ -18,6 +18,10 @@
 #include "view/display-messages.h"
 #include "view/object-describer.h"
 #include <algorithm>
+#ifdef __ANDROID__
+#include "main-android/main-android.h"
+#include "system/floor/floor-info.h"
+#endif
 
 void vary_item(PlayerType *player_ptr, INVENTORY_IDX i_idx, ITEM_NUMBER num)
 {
@@ -241,6 +245,19 @@ void reorder_pack(PlayerType *player_ptr)
 void update_inventory_arrangement(PlayerType *player_ptr)
 {
     auto &dur = DeferredUpdateRequests::get_instance();
+#ifdef __ANDROID__
+    if (hengband_android::is_android_auto_destroy_good_equip_enabled()) {
+        const bool in_dungeon = (player_ptr->current_floor_ptr != nullptr) && player_ptr->current_floor_ptr->is_underground();
+        if (hengband_android::consume_android_auto_destroy_sweep_request(in_dungeon)) {
+            for (const auto slot : INVEN_PACK_SLOTS) {
+                const auto &item = player_ptr->inventory[slot];
+                if (item && item->is_valid()) {
+                    autopick_alter_item(player_ptr, slot, true);
+                }
+            }
+        }
+    }
+#endif
     if (dur.has(InventoryArrangementFlag::AUTO_DESTRUCTION)) {
         dur.reset_flag(InventoryArrangementFlag::AUTO_DESTRUCTION);
         autopick_delayed_alter(player_ptr);

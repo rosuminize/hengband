@@ -8,3 +8,7 @@ Y:always_pickup
 
 # 常にプレイヤーを中心に置く
 Y:center_player
+
+# 簡易鑑定・鑑定時に自動破壊を適用する
+Y:destroy_feeling
+Y:destroy_identify

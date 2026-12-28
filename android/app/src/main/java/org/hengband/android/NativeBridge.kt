@@ -72,6 +72,9 @@ object NativeBridge {
     )
 
     @JvmStatic
+    external fun nativeSetAutoDestroyGoodEquip(enabled: Boolean, sweepNow: Boolean)
+
+    @JvmStatic
     external fun nativeGetState(): Int
 
     @JvmStatic
