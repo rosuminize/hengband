@@ -23,6 +23,8 @@
 #include "player/process-name.h"
 #include "sv-definition/sv-bow-types.h"
 #include "system/angband.h"
+#include "system/dungeon/dungeon-definition.h"
+#include "system/dungeon/quest-definition.h"
 #include "system/enums/terrain/terrain-characteristics.h"
 #include "system/floor/floor-info.h"
 #include "system/gamevalue.h"
@@ -1047,8 +1049,13 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
         break;
     }
 
-    // フェーズ3: 下り階段がまだ見つかっていない場合、行き止まり通路の先端で隠し扉を探索 (s)
-    if (!has_discovered_down_stairs(floor)) {
+    const bool is_special_floor = floor.is_special();
+    const bool has_active_quest = (floor.get_quest_id() != QuestId::NONE);
+    const bool is_deepest_floor = floor.is_underground() && !is_special_floor && (floor.dun_level >= floor.get_dungeon_definition().maxdepth);
+    const bool down_stairs_expected = !is_special_floor && !has_active_quest && !is_deepest_floor;
+
+    // フェーズ3: 通常階で下り階段がまだ見つかっていない場合（またはランダムクエスト階でボス探索中）、行き止まり通路の先端で隠し扉を探索 (s)
+    if (!has_discovered_down_stairs(floor) && !is_special_floor && !is_deepest_floor) {
         for (int retry = 0; retry < 6; ++retry) {
             const auto res = find_auto_dead_end_search_step(floor, p_pos);
             if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
@@ -1068,8 +1075,16 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos)
 
     if (has_discovered_down_stairs(floor)) {
         stop_auto_combat("この階の探索が完了しました！（↓下階段 で移動できます）", true);
-    } else {
+    } else if (is_special_floor) {
+        stop_auto_combat("クエスト／特殊階の探索が完了しました！（↑上階段 で戻れます）", true);
+    } else if (has_active_quest) {
+        stop_auto_combat("クエスト階の探索が完了しました（ボス撃破後に下り階段が出現します）", true);
+    } else if (is_deepest_floor) {
+        stop_auto_combat("このダンジョン最深階の探索が完了しました！（↑上階段 で戻れます）", true);
+    } else if (down_stairs_expected) {
         stop_auto_combat("到達可能な範囲を探索しました（下り階段は未発見：部屋の壁の隠し扉(s)や瓦礫の掘削をご確認ください）", true);
+    } else {
+        stop_auto_combat("この階の探索が完了しました！", true);
     }
     return {};
 }
@@ -1207,9 +1222,17 @@ std::string step_auto_stairs(const FloorType &floor, const Pos2D &p_pos, bool go
         break;
     }
 
-    stop_auto_combat(
-        go_up ? "見つかっている上り階段が見つかりません" : "見つかっている下り階段が見つかりません",
-        true);
+    if (go_up) {
+        stop_auto_combat("見つかっている上り階段が見つかりません", true);
+    } else if (floor.is_special()) {
+        stop_auto_combat("このクエスト／特殊階には下り階段がありません", true);
+    } else if (floor.get_quest_id() != QuestId::NONE) {
+        stop_auto_combat("クエスト達成（ボス撃破）まで下り階段は出現しません", true);
+    } else if (floor.is_underground() && floor.dun_level >= floor.get_dungeon_definition().maxdepth) {
+        stop_auto_combat("このダンジョンの最深階のため下り階段はありません", true);
+    } else {
+        stop_auto_combat("見つかっている下り階段が見つかりません", true);
+    }
     return {};
 }
 
