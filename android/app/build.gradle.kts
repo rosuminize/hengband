@@ -29,8 +29,8 @@ android {
         applicationId = "org.hengband.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "3.0.2.7-beta-android.20"
+        versionCode = 21
+        versionName = "3.0.2.7-beta-android.21"
 
         ndk {
             abiFilters += targetAbis

@@ -37,6 +37,7 @@ enum class AutoTask : int {
     NORMAL = 0,
     STAIRS_UP = 1,
     STAIRS_DOWN = 2,
+    RETURN_TO_SURFACE = 3,
 };
 
 bool is_android_auto_destroy_good_equip_enabled();

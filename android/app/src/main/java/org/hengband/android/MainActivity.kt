@@ -443,6 +443,28 @@ class MainActivity : Activity(), NativeBridge.Callback {
             )
         }
 
+        // 持ち物満杯でも地上まで自動で上り階段を探して登り続ける徒歩帰還ボタン
+        val returnBtn = makeKeyButton(
+            label = "🏠 徒歩帰還",
+            bgHex = "#2D2546",
+            textHex = "#DDD6FE",
+            textSp = 13f,
+            onClick = { startAutoReturnToSurface() }
+        ).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            minWidth = dp(78)
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        row.addView(
+            returnBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply {
+                setMargins(dp(2), 0, dp(3), 0)
+            }
+        )
+
         val keys: List<Pair<String, () -> Unit>> = listOf(
             "↵Menu" to { NativeBridge.nativePushKey(NativeBridge.KEY_ENTER) },
             "ESC" to { NativeBridge.nativePushKey(NativeBridge.KEY_ESC) },
@@ -889,6 +911,14 @@ class MainActivity : Activity(), NativeBridge.Callback {
         NativeBridge.nativeStartAutoStairs(goUp)
     }
 
+    private fun startAutoReturnToSurface() {
+        stopKeyRepeat()
+        runModeActive = false
+        updateRunButtonStyle()
+        applyAutoCombatConfig()
+        NativeBridge.nativeStartAutoReturnToSurface()
+    }
+
     private fun updateAutoCombatButtonStyle() {
         if (::autoToolbarButton.isInitialized) {
             if (autoCombatActive) {
@@ -1150,6 +1180,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val items = arrayOf(
             "オート設定（$autoModeLabel / HP${autoCombatHpPct}%停止）",
             "画面表示 OFF（裏でオート継続・省電力）",
+            "徒歩で地上へ帰還（持ち物満杯OK）",
             "上り階段まで移動 (<)",
             "下り階段まで移動 (>)",
             "セーブして終了 (Ctrl+X)",
@@ -1169,17 +1200,18 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 when (which) {
                     0 -> showAutoCombatSettingsDialog()
                     1 -> setStealthScreenOff(true)
-                    2 -> startAutoStairs(goUp = true)
-                    3 -> startAutoStairs(goUp = false)
-                    4 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
-                    5 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
-                    6 -> showBackupManagerDialog()
-                    7 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
-                    8 -> terminalView.resetZoom()
-                    9 -> showPadSizeDialog()
-                    10 -> showRepeatSpeedDialog()
-                    11 -> showSaveSelectorDialog()
-                    12 -> showHelpDialog()
+                    2 -> startAutoReturnToSurface()
+                    3 -> startAutoStairs(goUp = true)
+                    4 -> startAutoStairs(goUp = false)
+                    5 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
+                    6 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
+                    7 -> showBackupManagerDialog()
+                    8 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
+                    9 -> terminalView.resetZoom()
+                    10 -> showPadSizeDialog()
+                    11 -> showRepeatSpeedDialog()
+                    12 -> showSaveSelectorDialog()
+                    13 -> showHelpDialog()
                 }
             }
             .setNegativeButton("閉じる", null)
@@ -1627,6 +1659,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             ・上部の「AUTO」またはクイックバーの「⚡ オート探索」を押すと、ダンジョン内の未探索エリア・閉じた扉・見つけたアイテムやお金（自動破壊対象は除外）を自動で回収・探索し、敵を見つけたら自動で戦闘します。
             ・上部の「画面OFF」またはクイックバーの「🌑 画面OFF」を押すと、オート探索を裏で動かしたまま画面全体を真っ黒（省電力・最低輝度）に隠せます。画面をダブルタップ（または戻るキー）すると、オートを止めずにすぐ再表示できます。
             ・クイックバーの「↑上階段」「↓下階段」（または Menu）を押すと、発見済みの最寄り上り階段(<)／下り階段(>)まで自動で安全移動します（到着後は手動で < / > を押して移動）。
+            ・クイックバーの「🏠 徒歩帰還」（または Menu → 徒歩で地上へ帰還）を押すと、持ち物が満杯のままでもアイテム回収を省いて上り階段を探して自動で登り続け、地上まで一気に徒歩帰還します（HP低下・衰弱・確認画面では安全停止）。
             ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（ワーグ殲滅・ランダムクエスト等の討伐クエスト階では、クエスト達成対象を最優先で追跡・扉開放・罠解除・隠し扉探索・瓦礫掘削しながら積極的に討伐します）。
             ・増殖する敵（シラミ・スライム・カビ等）は標準で最優先で速攻処理し、3体以上になったらジリ貧になる前に自動停止します（設定から発見即停止／スルーにも変更可）。
             ・以下の条件で自動的に安全停止します:

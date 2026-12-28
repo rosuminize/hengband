@@ -184,6 +184,7 @@ struct AndroidFrontendState {
     GAME_TURN auto_patrol_epoch = -1;
     int auto_patrol_sweeps = 0;
     bool auto_started_in_active_quest = false;
+    bool auto_return_started_underground = false;
     std::deque<int> auto_explore_recent_pos;
     PRICE auto_explore_last_au = -1;
     int auto_explore_last_weight = -1;
@@ -394,6 +395,7 @@ void reset_auto_combat_runtime_state()
     g_state.auto_patrol_epoch = -1;
     g_state.auto_patrol_sweeps = 0;
     g_state.auto_started_in_active_quest = false;
+    g_state.auto_return_started_underground = false;
     g_state.auto_explore_recent_pos.clear();
     g_state.auto_explore_last_au = -1;
     g_state.auto_explore_last_weight = -1;
@@ -2270,6 +2272,158 @@ std::string step_auto_stairs(const FloorType &floor, const Pos2D &p_pos, bool go
     return {};
 }
 
+// 持ち物満杯でも上り階段を探して自動で登り続け、地上まで徒歩で帰還する
+std::string step_auto_return_to_surface(const FloorType &floor, const Pos2D &p_pos)
+{
+    if (!floor.is_underground()) {
+        stop_auto_combat(
+            g_state.auto_return_started_underground ? "地上に戻りました！（徒歩帰還完了）" : "すでに地上にいます",
+            true);
+        return {};
+    }
+
+    g_state.auto_return_started_underground = true;
+
+    const auto &cur_grid = floor.get_grid(p_pos);
+    if (cur_grid.has(TerrainCharacteristics::STAIRS) && cur_grid.has(TerrainCharacteristics::UP_STAIRS)) {
+        g_state.auto_explore_recent_pos.clear();
+        return "<";
+    }
+
+    const auto &effects = *p_ptr->effects();
+    if (effects.blindness().is_active()) {
+        stop_auto_combat("盲目状態のため徒歩帰還を停止しました", true);
+        return {};
+    }
+    if (effects.confusion().is_active()) {
+        stop_auto_combat("混乱状態のため徒歩帰還を停止しました", true);
+        return {};
+    }
+    if (effects.hallucination().is_active()) {
+        stop_auto_combat("幻覚状態のため徒歩帰還を停止しました", true);
+        return {};
+    }
+
+    sync_auto_floor_state(floor);
+
+    // ステップ1: 既に発見済みの上り階段（上り坑道含む）があれば一直線に向かう
+    for (int retry = 0; retry < 8; ++retry) {
+        const auto res = find_auto_stairs_step(floor, p_pos, true);
+        if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+            return std::string(1, res.dir);
+        }
+        if (res.kind == AutoExploreResult::Kind::OPEN_DOOR && res.dir != '\0') {
+            std::string keys;
+            if (try_open_or_bash_door(floor, res.door_key, res.dir, keys)) {
+                return keys;
+            }
+            continue;
+        }
+        break;
+    }
+
+    // ステップ2: 上り階段がまだ見つかっていない階では、アイテム回収をスキップして上り階段探索のみ行う
+    if (p_ptr->cur_lite <= 0) {
+        stop_auto_combat("明かりが切れたため徒歩帰還を停止しました（光源・燃料を確認）", true);
+        return {};
+    }
+
+    const int cur_pos_key = p_pos.y * 512 + p_pos.x;
+    if (g_state.auto_explore_recent_pos.empty() || g_state.auto_explore_recent_pos.back() != cur_pos_key) {
+        g_state.auto_explore_recent_pos.push_back(cur_pos_key);
+        if (g_state.auto_explore_recent_pos.size() > 16) {
+            g_state.auto_explore_recent_pos.pop_front();
+        }
+        int visits = 0;
+        for (const int k : g_state.auto_explore_recent_pos) {
+            if (k == cur_pos_key) {
+                ++visits;
+            }
+        }
+        if (visits >= 4) {
+            stop_auto_combat("同じ場所を往復しているため徒歩帰還を停止しました", true);
+            return {};
+        }
+    }
+
+    for (int retry = 0; retry < 8; ++retry) {
+        const auto res = find_auto_explore_step(floor, p_pos);
+        if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+            return std::string(1, res.dir);
+        }
+        if (res.kind == AutoExploreResult::Kind::OPEN_DOOR && res.dir != '\0') {
+            std::string keys;
+            if (try_open_or_bash_door(floor, res.door_key, res.dir, keys)) {
+                return keys;
+            }
+            continue;
+        }
+        if (res.kind == AutoExploreResult::Kind::DARK_BLOCKED) {
+            stop_auto_combat("明かりが切れたため徒歩帰還を停止しました（光源・燃料を確認）", true);
+            return {};
+        }
+        break;
+    }
+
+    for (int retry = 0; retry < 6; ++retry) {
+        const auto res = find_auto_trap_disarm_step(floor, p_pos);
+        if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+            return std::string(1, res.dir);
+        }
+        if (res.kind == AutoExploreResult::Kind::DISARM_TRAP && res.dir != '\0') {
+            g_state.auto_explore_recent_pos.clear();
+            const int tries = ++g_state.auto_trap_tries[res.door_key];
+            if (tries > 8) {
+                g_state.auto_skipped_traps.insert(res.door_key);
+                continue;
+            }
+            g_state.pending_auto_action = PendingAutoAction::OPEN_DOOR_DIR;
+            g_state.pending_open_dir = res.dir;
+            return "D";
+        }
+        break;
+    }
+
+    for (int retry = 0; retry < 6; ++retry) {
+        const auto res = find_auto_rubble_dig_step(floor, p_pos);
+        if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+            return std::string(1, res.dir);
+        }
+        if (res.kind == AutoExploreResult::Kind::DIG_RUBBLE && res.dir != '\0') {
+            g_state.auto_explore_recent_pos.clear();
+            const int tries = ++g_state.auto_rubble_tries[res.door_key];
+            if (tries > 16) {
+                g_state.auto_skipped_rubble.insert(res.door_key);
+                continue;
+            }
+            g_state.pending_auto_action = PendingAutoAction::OPEN_DOOR_DIR;
+            g_state.pending_open_dir = res.dir;
+            return rogue_like_commands ? std::string(1, static_cast<char>(KTRL('t'))) : std::string("T");
+        }
+        break;
+    }
+
+    for (int retry = 0; retry < 6; ++retry) {
+        const auto res = find_auto_dead_end_search_step(floor, p_pos);
+        if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+            return std::string(1, res.dir);
+        }
+        if (res.kind == AutoExploreResult::Kind::SEARCH_HERE) {
+            g_state.auto_explore_recent_pos.clear();
+            const int tries = ++g_state.auto_search_tries[res.door_key];
+            if (tries > 4) {
+                g_state.auto_searched_spots.insert(res.door_key);
+                continue;
+            }
+            return "s";
+        }
+        break;
+    }
+
+    stop_auto_combat("上り階段が見つからないため徒歩帰還を停止しました", true);
+    return {};
+}
+
 std::string step_auto_combat()
 {
     auto &world = AngbandWorld::get_instance();
@@ -2285,20 +2439,24 @@ std::string step_auto_combat()
 
     const auto task = static_cast<hengband_android::AutoTask>(g_state.auto_task.load());
     const bool is_stairs_task = (task == hengband_android::AutoTask::STAIRS_UP || task == hengband_android::AutoTask::STAIRS_DOWN);
-    if (is_stairs_task && g_state.auto_stairs_start_hp < 0) {
+    const bool is_return_task = (task == hengband_android::AutoTask::RETURN_TO_SURFACE);
+    const bool is_travel_task = is_stairs_task || is_return_task;
+    if (is_travel_task && g_state.auto_stairs_start_hp < 0) {
         g_state.auto_stairs_start_hp = p_ptr->chp;
     }
 
     // HP低下チェックはメッセージ送り(-more-)中も含めて常に判定する
-    // （階段移動時は開始時点よりダメージを受けた場合のみ低下判定し、安全な帰還を妨げない）
+    // （階段移動・徒歩帰還時は開始時点よりダメージを受けた場合のみ低下判定し、安全な帰還を妨げない）
     const int hp_pct = std::clamp(g_state.auto_combat_hp_pct.load(), 10, 95);
     const bool hp_low = (p_ptr->mhp > 0 && static_cast<long long>(p_ptr->chp) * 100LL <= static_cast<long long>(p_ptr->mhp) * static_cast<long long>(hp_pct));
-    if (!is_stairs_task && hp_low) {
+    if (!is_travel_task && hp_low) {
         stop_auto_combat("HPが " + std::to_string(hp_pct) + "% 以下になったためオートを停止しました", true);
         return {};
     }
-    if (is_stairs_task && hp_low && p_ptr->chp < g_state.auto_stairs_start_hp) {
-        stop_auto_combat("ダメージを受けHPが低下したため階段移動を停止しました", true);
+    if (is_travel_task && hp_low && p_ptr->chp < g_state.auto_stairs_start_hp) {
+        stop_auto_combat(
+            is_return_task ? "ダメージを受けHPが低下したため徒歩帰還を停止しました" : "ダメージを受けHPが低下したため階段移動を停止しました",
+            true);
         return {};
     }
 
@@ -2372,6 +2530,17 @@ std::string step_auto_combat()
     sync_auto_floor_state(floor);
     update_auto_seen_tiles(floor, p_pos, world.game_turn);
 
+    // 徒歩帰還モードで地上に到着していれば即完了
+    if (is_return_task) {
+        if (!floor.is_underground()) {
+            stop_auto_combat(
+                g_state.auto_return_started_underground ? "地上に戻りました！（徒歩帰還完了）" : "すでに地上にいます",
+                true);
+            return {};
+        }
+        g_state.auto_return_started_underground = true;
+    }
+
     // 既に踏んだ（または足元に捨てた）のに拾われなかった非ゴールドアイテムは無限往復を防ぐため無視リストへ登録
     if (floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
         const auto &cur_grid = floor.get_grid(p_pos);
@@ -2386,7 +2555,7 @@ std::string step_auto_combat()
     }
 
     const bool quest_active_now = is_combat_quest_active_on_floor(floor);
-    if (!is_stairs_task && quest_active_now) {
+    if (!is_travel_task && quest_active_now) {
         g_state.auto_started_in_active_quest = true;
     }
 
@@ -2399,6 +2568,12 @@ std::string step_auto_combat()
             stop_auto_combat(
                 go_up ? "上り階段に到着しました！（< で上れます）" : "下り階段に到着しました！（> で下りられます）",
                 true);
+            return {};
+        }
+    } else if (is_return_task) {
+        // 徒歩帰還時は持ち物満杯・通常の空腹を許容し、衰弱レベルのみ安全停止
+        if (p_ptr->food < PY_FOOD_WEAK) {
+            stop_auto_combat("空腹で衰弱してきたため徒歩帰還を停止しました（食料を確認）", true);
             return {};
         }
     } else {
@@ -2479,8 +2654,10 @@ std::string step_auto_combat()
         enemies.push_back(cand);
     }
 
-    if (is_stairs_task && !enemies.empty() && hp_low) {
-        stop_auto_combat("敵を発見しHPが低いため階段移動を停止しました", true);
+    if (is_travel_task && !enemies.empty() && hp_low) {
+        stop_auto_combat(
+            is_return_task ? "敵を発見しHPが低いため徒歩帰還を停止しました" : "敵を発見しHPが低いため階段移動を停止しました",
+            true);
         return {};
     }
 
@@ -2502,6 +2679,9 @@ std::string step_auto_combat()
     }
 
     if (enemies.empty()) {
+        if (is_return_task) {
+            return step_auto_return_to_surface(floor, p_pos);
+        }
         if (is_stairs_task) {
             return step_auto_stairs(floor, p_pos, task == hengband_android::AutoTask::STAIRS_UP);
         }
@@ -2644,7 +2824,10 @@ std::string step_auto_combat()
         return std::string(1, approach_dir);
     }
 
-    // 視界内の敵が閉じた扉・壁・水等の向こうで直接近づけない場合、探索側で扉開放や別ターゲット討伐を継続する
+    // 視界内の敵が閉じた扉・壁・水等の向こうで直接近づけない場合、探索・帰還側で継続する
+    if (is_return_task) {
+        return step_auto_return_to_surface(floor, p_pos);
+    }
     if (!is_stairs_task && g_state.auto_explore_enabled.load()) {
         return step_auto_explore(floor, p_pos, world.game_turn);
     }
@@ -3265,6 +3448,22 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeStartAutoSta
     g_state.auto_combat_enabled.store(true);
     g_state.input_cv.notify_all();
     notify_auto_mode_changed(true, go_up ? "上り階段へ移動します" : "下り階段へ移動します");
+}
+
+JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeStartAutoReturnToSurface(
+    JNIEnv * /*env*/, jclass /*clazz*/)
+{
+    const auto state = static_cast<hengband_android::GameState>(g_state.game_state.load());
+    if (state != hengband_android::GameState::RUNNING) {
+        notify_auto_mode_changed(false, "ゲーム開始後に使用できます");
+        return;
+    }
+
+    g_state.auto_task.store(static_cast<int>(hengband_android::AutoTask::RETURN_TO_SURFACE));
+    g_state.auto_combat_reset_requested.store(true);
+    g_state.auto_combat_enabled.store(true);
+    g_state.input_cv.notify_all();
+    notify_auto_mode_changed(true, "徒歩で地上へ帰還します（持ち物満杯OK）");
 }
 
 JNIEXPORT jboolean JNICALL Java_org_hengband_android_NativeBridge_nativeIsAutoCombatEnabled(
