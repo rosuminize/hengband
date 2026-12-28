@@ -970,6 +970,92 @@ AutoExploreResult find_auto_trap_disarm_step(const FloorType &floor, const Pos2D
     return {};
 }
 
+// 通路や出入口を塞ぐ瓦礫 (:) の奥に未探索の床・扉等がある場合、瓦礫を掘って進む
+AutoExploreResult find_auto_rubble_dig_step(const FloorType &floor, const Pos2D &p_pos)
+{
+    const int h = floor.height;
+    const int w = floor.width;
+    if (h <= 2 || w <= 2 || !floor.contains(p_pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+        return {};
+    }
+
+    const size_t total = static_cast<size_t>(h) * static_cast<size_t>(w);
+    std::vector<char> first_dir(total, '\0');
+    std::vector<int> first_rubble(total, 0);
+    const auto idx_of = [w](int y, int x) -> size_t {
+        return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    };
+
+    constexpr int DIRS[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+    };
+
+    std::queue<Pos2D> q;
+    first_dir[idx_of(p_pos.y, p_pos.x)] = '5';
+    q.push(p_pos);
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        const bool is_origin = (cur == p_pos);
+        const size_t cidx = idx_of(cur.y, cur.x);
+        const char root_dir = first_dir[cidx];
+        const int root_rubble = first_rubble[cidx];
+
+        for (const auto &d : DIRS) {
+            const Pos2D npos(cur.y + d[0], cur.x + d[1]);
+            if (!floor.contains(npos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
+                continue;
+            }
+
+            const auto &ngrid = floor.get_grid(npos);
+
+            if (root_rubble != 0) {
+                const bool unexplored_non_wall = !(ngrid.info & CAVE_KNOWN)
+                    && ngrid.get_terrain().flags.has_not(TerrainCharacteristics::WALL);
+                const bool unexplored_door = ngrid.is_closed_door(true) && has_unexplored_neighbor(floor, npos);
+                if (unexplored_non_wall || unexplored_door) {
+                    const int ry = root_rubble / 512;
+                    const int rx = root_rubble % 512;
+                    if (std::max(std::abs(ry - p_pos.y), std::abs(rx - p_pos.x)) == 1) {
+                        return {
+                            AutoExploreResult::Kind::DIG_RUBBLE,
+                            delta_to_dir_char(ry - p_pos.y, rx - p_pos.x),
+                            root_rubble
+                        };
+                    }
+                    return { AutoExploreResult::Kind::MOVE, root_dir, root_rubble };
+                }
+            }
+
+            const size_t nidx = idx_of(npos.y, npos.x);
+            if (first_dir[nidx] != '\0') {
+                continue;
+            }
+
+            const char step_dir = is_origin ? delta_to_dir_char(d[0], d[1]) : root_dir;
+            if (is_auto_passable_tile(floor, npos)) {
+                first_dir[nidx] = step_dir;
+                first_rubble[nidx] = root_rubble;
+                q.push(npos);
+                continue;
+            }
+
+            if ((ngrid.info & (CAVE_KNOWN | CAVE_MARK | CAVE_VIEW)) && is_auto_rubble(ngrid)) {
+                const int rubble_key = npos.y * 512 + npos.x;
+                if (!g_state.auto_skipped_rubble.contains(rubble_key)) {
+                    first_dir[nidx] = step_dir;
+                    first_rubble[nidx] = (root_rubble != 0) ? root_rubble : rubble_key;
+                    q.push(npos);
+                }
+            }
+        }
+    }
+
+    return {};
+}
+
 // 下り階段が未発見のとき、行き止まり通路の先端で隠し扉を探索 (s) する
 AutoExploreResult find_auto_dead_end_search_step(const FloorType &floor, const Pos2D &p_pos)
 {
@@ -1892,6 +1978,7 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
             return std::string(1, res.dir);
         }
         if (res.kind == AutoExploreResult::Kind::DISARM_TRAP && res.dir != '\0') {
+            g_state.auto_explore_recent_pos.clear();
             const int tries = ++g_state.auto_trap_tries[res.door_key];
             if (tries > 8) {
                 g_state.auto_skipped_traps.insert(res.door_key);
@@ -1900,6 +1987,26 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
             g_state.pending_auto_action = PendingAutoAction::OPEN_DOOR_DIR;
             g_state.pending_open_dir = res.dir;
             return "D";
+        }
+        break;
+    }
+
+    // フェーズ2b: 通路や出入口を塞ぐ瓦礫 (:) の奥に未探索エリアがある場合、自動で掘って進む
+    for (int retry = 0; retry < 6; ++retry) {
+        const auto res = find_auto_rubble_dig_step(floor, p_pos);
+        if (res.kind == AutoExploreResult::Kind::MOVE && res.dir != '\0') {
+            return std::string(1, res.dir);
+        }
+        if (res.kind == AutoExploreResult::Kind::DIG_RUBBLE && res.dir != '\0') {
+            g_state.auto_explore_recent_pos.clear();
+            const int tries = ++g_state.auto_rubble_tries[res.door_key];
+            if (tries > 16) {
+                g_state.auto_skipped_rubble.insert(res.door_key);
+                continue;
+            }
+            g_state.pending_auto_action = PendingAutoAction::OPEN_DOOR_DIR;
+            g_state.pending_open_dir = res.dir;
+            return rogue_like_commands ? std::string(1, static_cast<char>(KTRL('t'))) : std::string("T");
         }
         break;
     }
