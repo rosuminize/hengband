@@ -105,8 +105,20 @@ class TerminalView @JvmOverloads constructor(
         return Pair(lastRequestedCols, lastRequestedRows)
     }
 
+    @Volatile
+    var renderSuppressed: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                if (!value) {
+                    lastRevision = -1L
+                    postInvalidateOnAnimation()
+                }
+            }
+        }
+
     fun notifyNativeFrameUpdated(termIndex: Int) {
-        if (termIndex == activeTermIndex) {
+        if (!renderSuppressed && termIndex == activeTermIndex) {
             postInvalidateOnAnimation()
         }
     }
@@ -270,6 +282,9 @@ class TerminalView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         canvas.drawColor(Color.BLACK)
+        if (renderSuppressed) {
+            return
+        }
 
         if (!pullSnapshot()) {
             textPaint.color = Color.LTGRAY

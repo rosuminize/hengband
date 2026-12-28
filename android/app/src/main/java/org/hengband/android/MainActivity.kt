@@ -8,14 +8,18 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -36,6 +40,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private lateinit var terminalView: TerminalView
     private lateinit var statusOverlay: TextView
     private lateinit var autoBannerView: TextView
+    private lateinit var stealthOverlay: FrameLayout
+    private lateinit var stealthHintText: TextView
     private lateinit var quickBarScroll: HorizontalScrollView
     private lateinit var padContainer: LinearLayout
     private lateinit var numpadContainer: LinearLayout
@@ -52,6 +58,11 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var activeRepeatButton: Button? = null
     private var activeRepeatNormalBgHex: String = "#1D2633"
     private var hideAutoBannerRunnable: Runnable? = null
+    private var hideStealthHintRunnable: Runnable? = null
+    private var stealthScreenOff = false
+    private var savedScreenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    private var lastStealthTapMs = 0L
+    private var pendingStealthReason: String? = null
 
     private var extractedLibDir: File? = null
     private var runModeActive = false
@@ -199,7 +210,62 @@ class MainActivity : Activity(), NativeBridge.Callback {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(248))
         )
 
-        return root
+        val outerRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        outerRoot.addView(
+            root,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // 画面OFF（ステルス／省電力）フルスクリーン黒幕オーバーレイ
+        // 一見何も映っていない状態でオート探索を継続でき、ダブルタップまたは戻るキーで即座に再表示
+        stealthOverlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            elevation = dp(24).toFloat()
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastStealthTapMs <= 450L) {
+                        lastStealthTapMs = 0L
+                        setStealthScreenOff(false)
+                    } else {
+                        lastStealthTapMs = now
+                    }
+                }
+                true
+            }
+        }
+        stealthHintText = TextView(this).apply {
+            text = "画面OFF中（裏で実行中）\nダブルタップ または 戻るキーで再表示"
+            setTextColor(Color.parseColor("#3B3F46"))
+            textSize = 12f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        stealthOverlay.addView(
+            stealthHintText,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+        outerRoot.addView(
+            stealthOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        return outerRoot
     }
 
     private fun buildTopBar(): View {
@@ -247,6 +313,13 @@ class MainActivity : Activity(), NativeBridge.Callback {
             }
         }
         bar.addView(autoToolbarButton)
+
+        val stealthBtn = makeToolbarButton("画面OFF") {
+            setStealthScreenOff(true)
+        }.apply {
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+        bar.addView(stealthBtn)
 
         bar.addView(makeToolbarButton("A-") { terminalView.adjustZoom(-0.12f) })
         bar.addView(makeToolbarButton("A+") { terminalView.adjustZoom(0.12f) })
@@ -317,6 +390,28 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 LinearLayout.LayoutParams.MATCH_PARENT
             ).apply {
                 setMargins(dp(3), 0, dp(3), 0)
+            }
+        )
+
+        // 画面表示 OFF ボタン（オート探索を裏で動かしたまま真っ黒表示にする）
+        val quickStealthBtn = makeKeyButton(
+            label = "🌑 画面OFF",
+            bgHex = "#1A1F29",
+            textHex = "#CBD5E1",
+            textSp = 13f,
+            onClick = { setStealthScreenOff(true) }
+        ).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            minWidth = dp(76)
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        row.addView(
+            quickStealthBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply {
+                setMargins(dp(2), 0, dp(3), 0)
             }
         )
 
@@ -829,6 +924,10 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     private fun showAutoToast(message: String) {
         if (message.isBlank()) return
+        if (stealthScreenOff) {
+            pendingStealthReason = message
+            return
+        }
         if (!::autoBannerView.isInitialized) {
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
             return
@@ -842,6 +941,86 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
         hideAutoBannerRunnable = hideRunnable
         repeatHandler.postDelayed(hideRunnable, 4500L)
+    }
+
+    private fun setStealthScreenOff(enabled: Boolean) {
+        if (stealthScreenOff == enabled) return
+        stealthScreenOff = enabled
+        lastStealthTapMs = 0L
+
+        hideStealthHintRunnable?.let { repeatHandler.removeCallbacks(it) }
+        hideStealthHintRunnable = null
+
+        if (enabled) {
+            stopKeyRepeat()
+            hideAutoBanner()
+            pendingStealthReason = null
+            if (::terminalView.isInitialized) {
+                terminalView.renderSuppressed = true
+            }
+            if (::stealthOverlay.isInitialized) {
+                stealthOverlay.visibility = View.VISIBLE
+                stealthHintText.visibility = View.VISIBLE
+                val hideHint = Runnable {
+                    if (::stealthHintText.isInitialized) {
+                        stealthHintText.visibility = View.GONE
+                    }
+                    hideStealthHintRunnable = null
+                }
+                hideStealthHintRunnable = hideHint
+                repeatHandler.postDelayed(hideHint, 1800L)
+            }
+            val lp = window.attributes
+            savedScreenBrightness = lp.screenBrightness
+            lp.screenBrightness = 0.01f
+            window.attributes = lp
+            applyStealthSystemBars(hide = true)
+        } else {
+            if (::stealthHintText.isInitialized) {
+                stealthHintText.visibility = View.GONE
+            }
+            if (::stealthOverlay.isInitialized) {
+                stealthOverlay.visibility = View.GONE
+            }
+            val lp = window.attributes
+            lp.screenBrightness = savedScreenBrightness
+            window.attributes = lp
+            applyStealthSystemBars(hide = false)
+            if (::terminalView.isInitialized) {
+                terminalView.renderSuppressed = false
+            }
+            val reason = pendingStealthReason
+            pendingStealthReason = null
+            if (!reason.isNullOrBlank()) {
+                showAutoToast(reason)
+            } else if (autoCombatActive) {
+                showAutoToast("画面表示 ON（オート継続中）")
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyStealthSystemBars(hide: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val controller = window.insetsController ?: return
+            if (hide) {
+                controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            } else {
+                controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            }
+        } else {
+            window.decorView.systemUiVisibility = if (hide) {
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
     }
 
     private fun applyPadSize() {
@@ -970,6 +1149,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val autoModeLabel = if (autoExploreEnabled) "探索+戦闘" else "戦闘のみ"
         val items = arrayOf(
             "オート設定（$autoModeLabel / HP${autoCombatHpPct}%停止）",
+            "画面表示 OFF（裏でオート継続・省電力）",
             "上り階段まで移動 (<)",
             "下り階段まで移動 (>)",
             "セーブして終了 (Ctrl+X)",
@@ -988,17 +1168,18 @@ class MainActivity : Activity(), NativeBridge.Callback {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> showAutoCombatSettingsDialog()
-                    1 -> startAutoStairs(goUp = true)
-                    2 -> startAutoStairs(goUp = false)
-                    3 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
-                    4 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
-                    5 -> showBackupManagerDialog()
-                    6 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
-                    7 -> terminalView.resetZoom()
-                    8 -> showPadSizeDialog()
-                    9 -> showRepeatSpeedDialog()
-                    10 -> showSaveSelectorDialog()
-                    11 -> showHelpDialog()
+                    1 -> setStealthScreenOff(true)
+                    2 -> startAutoStairs(goUp = true)
+                    3 -> startAutoStairs(goUp = false)
+                    4 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_X)
+                    5 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_S)
+                    6 -> showBackupManagerDialog()
+                    7 -> NativeBridge.nativePushKey(NativeBridge.KEY_CTRL_R)
+                    8 -> terminalView.resetZoom()
+                    9 -> showPadSizeDialog()
+                    10 -> showRepeatSpeedDialog()
+                    11 -> showSaveSelectorDialog()
+                    12 -> showHelpDialog()
                 }
             }
             .setNegativeButton("閉じる", null)
@@ -1444,6 +1625,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val msg = """
             【オート探索＆自動戦闘（AUTO）】
             ・上部の「AUTO」またはクイックバーの「⚡ オート探索」を押すと、ダンジョン内の未探索エリア・閉じた扉・見つけたアイテムやお金（自動破壊対象は除外）を自動で回収・探索し、敵を見つけたら自動で戦闘します。
+            ・上部の「画面OFF」またはクイックバーの「🌑 画面OFF」を押すと、オート探索を裏で動かしたまま画面全体を真っ黒（省電力・最低輝度）に隠せます。画面をダブルタップ（または戻るキー）すると、オートを止めずにすぐ再表示できます。
             ・クイックバーの「↑上階段」「↓下階段」（または Menu）を押すと、発見済みの最寄り上り階段(<)／下り階段(>)まで自動で安全移動します（到着後は手動で < / > を押して移動）。
             ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（ワーグ殲滅・ランダムクエスト等の討伐クエスト階では、クエスト達成対象を最優先で追跡・扉開放・罠解除・隠し扉探索・瓦礫掘削しながら積極的に討伐します）。
             ・増殖する敵（シラミ・スライム・カビ等）は標準で最優先で速攻処理し、3体以上になったらジリ貧になる前に自動停止します（設定から発見即停止／スルーにも変更可）。
@@ -1517,6 +1699,9 @@ class MainActivity : Activity(), NativeBridge.Callback {
     override fun onGameEnded(message: String) {
         runOnUiThread {
             stopKeyRepeat()
+            if (stealthScreenOff) {
+                setStealthScreenOff(false)
+            }
             autoCombatActive = false
             updateAutoCombatButtonStyle()
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1598,6 +1783,11 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        // 画面OFF中は戻るキーで画面再表示のみ行う（オート探索は止めない）
+        if (stealthScreenOff) {
+            setStealthScreenOff(false)
+            return
+        }
         // 戻るキーはローグライクで頻用する ESC に割り当てる
         if (NativeBridge.nativeGetState() == NativeBridge.STATE_RUNNING) {
             NativeBridge.nativePushKey(NativeBridge.KEY_ESC)
@@ -1611,14 +1801,33 @@ class MainActivity : Activity(), NativeBridge.Callback {
             onBackPressed()
             return true
         }
+        if (stealthScreenOff) {
+            if (keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+            ) {
+                return super.onKeyDown(keyCode, event)
+            }
+            return true
+        }
         if (terminalView.handleKeyDown(keyCode, event)) {
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && stealthScreenOff) {
+            applyStealthSystemBars(hide = true)
+        }
+    }
+
     override fun onPause() {
         stopKeyRepeat()
+        if (stealthScreenOff) {
+            setStealthScreenOff(false)
+        }
         if (autoCombatActive) {
             NativeBridge.nativeSetAutoCombat(false)
         }
@@ -1628,6 +1837,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
     override fun onDestroy() {
         stopKeyRepeat()
         hideAutoBanner()
+        hideStealthHintRunnable?.let { repeatHandler.removeCallbacks(it) }
+        hideStealthHintRunnable = null
         if (isFinishing) {
             NativeBridge.nativeRequestShutdown()
         }
