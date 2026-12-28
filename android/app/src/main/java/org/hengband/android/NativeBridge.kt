@@ -23,6 +23,10 @@ object NativeBridge {
     const val AUTO_STYLE_SHOOT_OR_MELEE: Int = 1
     const val AUTO_STYLE_MACRO_OR_MELEE: Int = 2
 
+    const val AUTO_MULTIPLIER_STOP_ON_SIGHT: Int = 0
+    const val AUTO_MULTIPLIER_IGNORE_DISTANT: Int = 1
+    const val AUTO_MULTIPLIER_BURST_OR_STOP: Int = 2
+
     init {
         System.loadLibrary("hengband_android")
     }
@@ -73,6 +77,9 @@ object NativeBridge {
 
     @JvmStatic
     external fun nativeSetAutoDestroyGoodEquip(enabled: Boolean, sweepNow: Boolean)
+
+    @JvmStatic
+    external fun nativeSetAutoMultiplierMode(mode: Int)
 
     @JvmStatic
     external fun nativeGetState(): Int

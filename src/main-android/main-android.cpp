@@ -14,6 +14,7 @@
 #include "locale/character-encoding.h"
 #include "locale/multibyte-char.h"
 #include "main/angband-initializer.h"
+#include "monster-race/race-misc-flags.h"
 #include "monster/monster-timed-effects.h"
 #include "object/object-info.h"
 #include "object/tval-types.h"
@@ -27,6 +28,7 @@
 #include "system/gamevalue.h"
 #include "system/grid-type-definition.h"
 #include "system/item/item-entity.h"
+#include "system/monrace/monrace-definition.h"
 #include "system/monster-entity.h"
 #include "system/player-type-definition.h"
 #include "system/system-variables.h"
@@ -141,6 +143,7 @@ struct AndroidFrontendState {
     std::atomic<bool> auto_explore_enabled{ true };
     std::atomic<bool> auto_destroy_good_equip{ true };
     std::atomic<int> auto_destroy_sweep_mode{ 1 }; // 0=none, 1=sweep in dungeon, 2=sweep immediately
+    std::atomic<int> auto_multiplier_mode{ static_cast<int>(hengband_android::AutoMultiplierMode::BURST_OR_STOP) };
     std::atomic<int> auto_combat_style{ static_cast<int>(hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) };
     std::atomic<int> auto_combat_hp_pct{ 60 };
     std::atomic<int> auto_combat_delay_ms{ 95 };
@@ -468,6 +471,11 @@ bool find_auto_shoot_setup(char &out_ammo_label, int &out_bow_range)
     return false;
 }
 
+bool is_multiplier_monster(const MonsterEntity &m)
+{
+    return m.get_apparent_monrace().misc_flags.has(MonsterMiscType::MULTIPLY);
+}
+
 bool is_auto_passable_tile(const FloorType &floor, const Pos2D &pos)
 {
     if (!floor.contains(pos, FloorBoundary::OUTER_WALL_EXCLUSIVE)) {
@@ -479,10 +487,10 @@ bool is_auto_passable_tile(const FloorType &floor, const Pos2D &pos)
         return false;
     }
 
-    // 友好モンスター・ペットがいるマスは踏み込まない
+    // 他のモンスター（友好・無視中の増殖モンスター等）がいるマスは通過不可とする
     if (grid.has_monster()) {
         const auto &m = floor.m_list[grid.m_idx];
-        if (m.is_valid() && !m.is_hostile()) {
+        if (m.is_valid()) {
             return false;
         }
     }
@@ -517,7 +525,9 @@ bool is_auto_passable_tile(const FloorType &floor, const Pos2D &pos)
     return true;
 }
 
-char find_bfs_approach_dir(const FloorType &floor, const Pos2D &p_pos, bool awake_only)
+char find_bfs_approach_dir(
+    const FloorType &floor, const Pos2D &p_pos, bool awake_only,
+    bool multiplier_only = false, bool skip_multipliers = false)
 {
     constexpr int RADIUS = 24;
     constexpr int SIZE = RADIUS * 2 + 1;
@@ -557,6 +567,13 @@ char find_bfs_approach_dir(const FloorType &floor, const Pos2D &p_pos, bool awak
             return false;
         }
         if (awake_only && m.has_timed_effect(MonsterTimedEffect::SLEEP)) {
+            return false;
+        }
+        const bool is_mult = is_multiplier_monster(m);
+        if (multiplier_only && !is_mult) {
+            return false;
+        }
+        if (skip_multipliers && is_mult) {
             return false;
         }
         return true;
@@ -894,10 +911,12 @@ std::string step_auto_combat()
         int hp = 0;
         bool awake = false;
         bool proj = false;
+        bool multiplier = false;
     };
 
     std::vector<EnemyCandidate> enemies;
     enemies.reserve(16);
+    int visible_multipliers = 0;
 
     for (short m_idx = 1; m_idx < floor.m_max; ++m_idx) {
         const auto &m = floor.m_list[m_idx];
@@ -922,7 +941,28 @@ std::string step_auto_combat()
         cand.hp = m.hp;
         cand.awake = !m.has_timed_effect(MonsterTimedEffect::SLEEP);
         cand.proj = (cheb == 1) || projectable(floor, p_pos, m.get_position());
+        cand.multiplier = is_multiplier_monster(m);
+        if (cand.multiplier) {
+            ++visible_multipliers;
+        }
         enemies.push_back(cand);
+    }
+
+    const auto mult_mode = static_cast<hengband_android::AutoMultiplierMode>(g_state.auto_multiplier_mode.load());
+    if (mult_mode == hengband_android::AutoMultiplierMode::STOP_ON_SIGHT && visible_multipliers > 0) {
+        stop_auto_combat("増殖モンスターを発見したためオートを停止しました", true);
+        return {};
+    }
+
+    if (visible_multipliers >= 3) {
+        stop_auto_combat("増殖モンスターが " + std::to_string(visible_multipliers) + " 体になったためオートを停止しました", true);
+        return {};
+    }
+
+    if (mult_mode == hengband_android::AutoMultiplierMode::IGNORE_DISTANT && visible_multipliers > 0) {
+        std::erase_if(enemies, [](const EnemyCandidate &e) {
+            return e.multiplier && e.cheb > 1;
+        });
     }
 
     if (enemies.empty()) {
@@ -935,16 +975,20 @@ std::string step_auto_combat()
 
     const auto style = static_cast<hengband_android::AutoCombatStyle>(g_state.auto_combat_style.load());
     const bool is_afraid = p_ptr->effects()->fear().is_active();
+    const bool prefer_mult = (mult_mode == hengband_android::AutoMultiplierMode::BURST_OR_STOP);
 
-    // 優先1: 隣接している敵を近接攻撃（起きている敵・HPが少ない敵を優先）
+    // 優先1: 隣接している敵を近接攻撃（増殖モンスター最優先・起きている敵・HPが少ない敵を優先）
     const EnemyCandidate *best_adj = nullptr;
     for (const auto &e : enemies) {
         if (e.cheb != 1) {
             continue;
         }
+        const bool e_mp = prefer_mult && e.multiplier;
+        const bool b_mp = (best_adj != nullptr) && prefer_mult && best_adj->multiplier;
         if (best_adj == nullptr
-            || (e.awake && !best_adj->awake)
-            || (e.awake == best_adj->awake && e.hp < best_adj->hp)) {
+            || (e_mp && !b_mp)
+            || (e_mp == b_mp && e.awake && !best_adj->awake)
+            || (e_mp == b_mp && e.awake == best_adj->awake && e.hp < best_adj->hp)) {
             best_adj = &e;
         }
     }
@@ -953,7 +997,7 @@ std::string step_auto_combat()
         return std::string(1, delta_to_dir_char(best_adj->dy, best_adj->dx));
     }
 
-    // 優先2: 遠距離攻撃（射撃優先 / カスタム遠距離マクロ）
+    // 優先2: 遠距離攻撃（射撃優先 / カスタム遠距離マクロ。増殖モンスターを最優先で狙う）
     if (style == hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) {
         char ammo_label = '\0';
         int bow_range = 0;
@@ -963,10 +1007,13 @@ std::string step_auto_combat()
                 if (!e.proj || e.cdis > bow_range) {
                     continue;
                 }
+                const bool e_mp = prefer_mult && e.multiplier;
+                const bool b_mp = (best_shot != nullptr) && prefer_mult && best_shot->multiplier;
                 if (best_shot == nullptr
-                    || (e.awake && !best_shot->awake)
-                    || (e.awake == best_shot->awake && e.cdis < best_shot->cdis)
-                    || (e.awake == best_shot->awake && e.cdis == best_shot->cdis && e.hp < best_shot->hp)) {
+                    || (e_mp && !b_mp)
+                    || (e_mp == b_mp && e.awake && !best_shot->awake)
+                    || (e_mp == b_mp && e.awake == best_shot->awake && e.cdis < best_shot->cdis)
+                    || (e_mp == b_mp && e.awake == best_shot->awake && e.cdis == best_shot->cdis && e.hp < best_shot->hp)) {
                     best_shot = &e;
                 }
             }
@@ -989,10 +1036,13 @@ std::string step_auto_combat()
                 if (!e.proj) {
                     continue;
                 }
+                const bool e_mp = prefer_mult && e.multiplier;
+                const bool b_mp = (best_proj != nullptr) && prefer_mult && best_proj->multiplier;
                 if (best_proj == nullptr
-                    || (e.awake && !best_proj->awake)
-                    || (e.awake == best_proj->awake && e.cdis < best_proj->cdis)
-                    || (e.awake == best_proj->awake && e.cdis == best_proj->cdis && e.hp < best_proj->hp)) {
+                    || (e_mp && !b_mp)
+                    || (e_mp == b_mp && e.awake && !best_proj->awake)
+                    || (e_mp == b_mp && e.awake == best_proj->awake && e.cdis < best_proj->cdis)
+                    || (e_mp == b_mp && e.awake == best_proj->awake && e.cdis == best_proj->cdis && e.hp < best_proj->hp)) {
                     best_proj = &e;
                 }
             }
@@ -1012,16 +1062,26 @@ std::string step_auto_combat()
         return {};
     }
 
-    // 優先3: 最も近い視界内の敵に向かって安全に1歩接近
-    char approach_dir = find_bfs_approach_dir(floor, p_pos, true);
+    // 優先3: 最も近い視界内の敵に向かって安全に1歩接近（速攻モード時は増殖モンスターへ最優先接近）
+    char approach_dir = '\0';
+    if (prefer_mult && visible_multipliers > 0) {
+        approach_dir = find_bfs_approach_dir(floor, p_pos, true, true, false);
+        if (approach_dir == '\0') {
+            approach_dir = find_bfs_approach_dir(floor, p_pos, false, true, false);
+        }
+    }
     if (approach_dir == '\0') {
-        approach_dir = find_bfs_approach_dir(floor, p_pos, false);
+        const bool skip_mult = (mult_mode == hengband_android::AutoMultiplierMode::IGNORE_DISTANT);
+        approach_dir = find_bfs_approach_dir(floor, p_pos, true, false, skip_mult);
+        if (approach_dir == '\0') {
+            approach_dir = find_bfs_approach_dir(floor, p_pos, false, false, skip_mult);
+        }
     }
     if (approach_dir != '\0') {
         return std::string(1, approach_dir);
     }
 
-    stop_auto_combat("敵に近づけないため自動戦闘を停止しました", true);
+    stop_auto_combat("敵に近づけないためオートを停止しました", true);
     return {};
 }
 
@@ -1664,6 +1724,12 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoDestr
     } else {
         g_state.auto_destroy_sweep_mode.store(0);
     }
+}
+
+JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoMultiplierMode(
+    JNIEnv * /*env*/, jclass /*clazz*/, jint mode)
+{
+    g_state.auto_multiplier_mode.store(std::clamp(static_cast<int>(mode), 0, 2));
 }
 
 JNIEXPORT jint JNICALL Java_org_hengband_android_NativeBridge_nativeGetState(

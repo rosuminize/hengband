@@ -27,6 +27,12 @@ enum class AutoCombatStyle : int {
     MACRO_OR_MELEE = 2,
 };
 
+enum class AutoMultiplierMode : int {
+    STOP_ON_SIGHT = 0,
+    IGNORE_DISTANT = 1,
+    BURST_OR_STOP = 2,
+};
+
 bool is_android_auto_destroy_good_equip_enabled();
 bool consume_android_auto_destroy_sweep_request(bool in_dungeon);
 

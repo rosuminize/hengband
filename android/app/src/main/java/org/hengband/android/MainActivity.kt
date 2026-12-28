@@ -61,6 +61,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var repeatSpeedMode = 1 // 0 = slow, 1 = normal, 2 = fast
     private var autoExploreEnabled = true
     private var autoDestroyGoodEquip = true
+    private var autoMultiplierMode = NativeBridge.AUTO_MULTIPLIER_BURST_OR_STOP
     private var autoCombatStyle = NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE
     private var autoCombatHpPct = 60
     private var autoCombatSpeedMode = 1 // 0 = slow (180ms), 1 = normal (95ms), 2 = fast (45ms)
@@ -79,6 +80,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         repeatSpeedMode = prefs.getInt("repeat_speed", 1).coerceIn(0, 2)
         autoExploreEnabled = prefs.getBoolean("auto_explore", true)
         autoDestroyGoodEquip = prefs.getBoolean("auto_destroy_good_equip", true)
+        autoMultiplierMode = prefs.getInt("auto_multiplier_mode", NativeBridge.AUTO_MULTIPLIER_BURST_OR_STOP).coerceIn(0, 2)
         autoCombatStyle = prefs.getInt("auto_style", NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE).coerceIn(0, 2)
         autoCombatHpPct = prefs.getInt("auto_hp_pct", 60).coerceIn(10, 95)
         autoCombatSpeedMode = prefs.getInt("auto_speed", 1).coerceIn(0, 2)
@@ -693,6 +695,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             enabled = autoDestroyGoodEquip,
             sweepNow = false
         )
+        NativeBridge.nativeSetAutoMultiplierMode(autoMultiplierMode)
     }
 
     private fun toggleAutoCombat() {
@@ -1109,6 +1112,11 @@ class MainActivity : Activity(), NativeBridge.Callback {
             NativeBridge.AUTO_STYLE_MACRO_OR_MELEE -> "カスタム遠距離マクロ＋近接"
             else -> "射撃優先＋近接（おすすめ）"
         }
+        val multLabel = when (autoMultiplierMode) {
+            NativeBridge.AUTO_MULTIPLIER_STOP_ON_SIGHT -> "発見したら即停止"
+            NativeBridge.AUTO_MULTIPLIER_IGNORE_DISTANT -> "スルー（隣接のみ迎撃）"
+            else -> "最優先で速攻＋3体以上で停止"
+        }
         val speedLabel = when (autoCombatSpeedMode) {
             0 -> "ゆっくり (180ms)"
             2 -> "速い (45ms)"
@@ -1119,6 +1127,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         val items = arrayOf(
             "動作モード: $modeLabel",
             "戦闘スタイル: $styleLabel",
+            "増殖モンスター対策: $multLabel",
             "HP 停止ライン: ${autoCombatHpPct}% 以下で自動停止",
             "オート速度: $speedLabel",
             "武器防具の上質以下を自動破壊: $destroyLabel",
@@ -1131,13 +1140,32 @@ class MainActivity : Activity(), NativeBridge.Callback {
                 when (which) {
                     0 -> showAutoModeTypeDialog()
                     1 -> showAutoCombatStyleDialog()
-                    2 -> showAutoCombatHpDialog()
-                    3 -> showAutoCombatSpeedDialog()
-                    4 -> showAutoDestroyGoodEquipDialog()
-                    5 -> showAutoCombatMacroDialog()
+                    2 -> showAutoMultiplierModeDialog()
+                    3 -> showAutoCombatHpDialog()
+                    4 -> showAutoCombatSpeedDialog()
+                    5 -> showAutoDestroyGoodEquipDialog()
+                    6 -> showAutoCombatMacroDialog()
                 }
             }
             .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    private fun showAutoMultiplierModeDialog() {
+        val choices = arrayOf(
+            "発見したら即オート停止（扉閉め・範囲攻撃・撤退を手動判断）",
+            "追いかけずスルー（隣接時のみ迎撃・3体以上で自動停止）",
+            "最優先で速攻処理＋3体以上で自動停止（おすすめ・ジリ貧防止）"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("増殖モンスター対策")
+            .setSingleChoiceItems(choices, autoMultiplierMode) { dialog, which ->
+                autoMultiplierMode = which
+                prefs.edit().putInt("auto_multiplier_mode", autoMultiplierMode).apply()
+                NativeBridge.nativeSetAutoMultiplierMode(autoMultiplierMode)
+                dialog.dismiss()
+            }
+            .setNegativeButton("戻る") { _, _ -> showAutoCombatSettingsDialog() }
             .show()
     }
 
@@ -1285,11 +1313,12 @@ class MainActivity : Activity(), NativeBridge.Callback {
             【オート探索＆自動戦闘（AUTO）】
             ・上部の「AUTO」またはクイックバーの「⚡ オート探索」を押すと、ダンジョン内の未探索エリアと閉じた扉を自動で探索し、敵を見つけたら自動で戦闘します。
             ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（階段移動は手動で安全に行えます）。
+            ・増殖する敵（シラミ・スライム・カビ等）は標準で最優先で速攻処理し、3体以上になったらジリ貧になる前に自動停止します（設定から発見即停止／スルーにも変更可）。
             ・以下の条件で自動的に安全停止します:
               1. HPが設定ライン（初期値 60%）以下になった時
               2. 空腹・持ち物満杯・盲目／混乱／幻覚・明かり切れの時
-              3. 確認プロンプトが出た時・手動でキー／パッドを押した時
-            ・「AUTO」ボタンを長押し、または「Menu → オート設定」から「自動探索＋自動戦闘 / 自動戦闘のみ」切替・戦闘スタイル・HPライン・速度を変更できます。
+              3. 増殖モンスターが3体以上に増えた時・確認プロンプトが出た時・手動操作時
+            ・「AUTO」ボタンを長押し、または「Menu → オート設定」から動作モード・戦闘スタイル・増殖対策・HPライン・速度を変更できます。
 
             【武器防具の自動破壊（初期設定 ON）】
             ・鑑定済みまたは簡易鑑定済みの「上質以下（上質・並・壊れ・呪い）」の武器・防具を自動で破壊します。
