@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -51,7 +52,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private lateinit var autoToolbarButton: Button
     private var autoQuickButton: Button? = null
     private lateinit var padToggleButton: Button
-    private lateinit var numpadToggleButton: Button
+    private lateinit var kbToolbarButton: Button
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val repeatHandler = Handler(Looper.getMainLooper())
@@ -64,6 +65,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var savedScreenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
     private var lastStealthTapMs = 0L
     private var pendingStealthReason: String? = null
+    private var softKeyboardVisible = false
+    private var kbOpeningGraceUntilMs = 0L
 
     private var extractedLibDir: File? = null
     private var runModeActive = false
@@ -327,6 +330,23 @@ class MainActivity : Activity(), NativeBridge.Callback {
             )
         )
 
+        // ソフトキーボード(IME)の開閉を検知し、表示中はテンキー/パッドを自動非表示にして画面を広く保つ
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            outerRoot.setOnApplyWindowInsetsListener { v, insets ->
+                val imeOpen = insets.isVisible(WindowInsets.Type.ime())
+                onImeVisibilityChanged(imeOpen)
+                v.onApplyWindowInsets(insets)
+            }
+        } else {
+            val visibleRect = Rect()
+            outerRoot.viewTreeObserver.addOnGlobalLayoutListener {
+                outerRoot.getWindowVisibleDisplayFrame(visibleRect)
+                val rootHeight = outerRoot.rootView.height
+                val imeOpen = (rootHeight - visibleRect.bottom) > dp(140)
+                onImeVisibilityChanged(imeOpen)
+            }
+        }
+
         return outerRoot
     }
 
@@ -386,20 +406,19 @@ class MainActivity : Activity(), NativeBridge.Callback {
         bar.addView(makeToolbarButton("A-") { terminalView.adjustZoom(-0.12f) })
         bar.addView(makeToolbarButton("A+") { terminalView.adjustZoom(0.12f) })
 
-        numpadToggleButton = makeToolbarButton("123") {
-            toggleNumpadMode()
-        }
-        bar.addView(numpadToggleButton)
-
         padToggleButton = makeToolbarButton("Pad") {
             numpadMode = false
+            if (softKeyboardVisible) {
+                hideSoftKeyboard()
+            }
             padMode = (padMode + 2) % 3 // 2 -> 1 -> 0 -> 2
             prefs.edit().putInt("pad_mode", padMode).apply()
             applyPadVisibility()
         }
         bar.addView(padToggleButton)
 
-        bar.addView(makeToolbarButton("KB") { toggleSoftKeyboard() })
+        kbToolbarButton = makeToolbarButton("KB") { toggleSoftKeyboard() }
+        bar.addView(kbToolbarButton)
 
         scroll.addView(bar)
         outer.addView(
@@ -597,7 +616,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         )
         actionCol.addView(r2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Row 3: 持物 i, y, n, 123 数字パッド切替
+        // Row 3: 持物 i, y, n, KB キーボード切替
         val r3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r3.addView(
             makeKeyButton("持物 i", "#1E2530", "#D2DCE6", 13f) {
@@ -624,8 +643,8 @@ class MainActivity : Activity(), NativeBridge.Callback {
             }
         )
         r3.addView(
-            makeKeyButton("123", "#27374D", "#FFD580", 14f) {
-                toggleNumpadMode()
+            makeKeyButton("KB", "#27374D", "#FFD580", 14f) {
+                toggleSoftKeyboard()
             }.apply { typeface = Typeface.DEFAULT_BOLD },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.85f).apply {
                 setMargins(dp(2), dp(3), dp(3), dp(3))
@@ -966,6 +985,9 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
         if (enabled) {
             stopKeyRepeat()
+            if (softKeyboardVisible) {
+                hideSoftKeyboard()
+            }
             hideAutoBanner()
             pendingStealthReason = null
             if (::terminalView.isInitialized) {
@@ -1064,16 +1086,32 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     private fun applyPadVisibility() {
         stopKeyRepeat()
+        if (::kbToolbarButton.isInitialized) {
+            if (softKeyboardVisible) {
+                kbToolbarButton.text = "KB:ON"
+                kbToolbarButton.background = makeRoundedBg("#2B4C7E", "#79C0FF", 6)
+                kbToolbarButton.setTextColor(Color.WHITE)
+            } else {
+                kbToolbarButton.text = "KB"
+                kbToolbarButton.background = makeRoundedBg("#21262D", "#30363D", 6)
+                kbToolbarButton.setTextColor(Color.parseColor("#E6EDF3"))
+            }
+        }
+
+        if (softKeyboardVisible) {
+            // ソフトキーボード表示中はテンキー・パッドを隠してゲーム画面を広く確保する
+            quickBarScroll.visibility = if (padMode == 0) View.GONE else View.VISIBLE
+            padContainer.visibility = View.GONE
+            numpadContainer.visibility = View.GONE
+            return
+        }
+
         if (numpadMode) {
             quickBarScroll.visibility = View.VISIBLE
             padContainer.visibility = View.GONE
             numpadContainer.visibility = View.VISIBLE
-            numpadToggleButton.background = makeRoundedBg("#2B4C7E", "#79C0FF", 6)
-            numpadToggleButton.setTextColor(Color.WHITE)
         } else {
             numpadContainer.visibility = View.GONE
-            numpadToggleButton.background = makeRoundedBg("#21262D", "#30363D", 6)
-            numpadToggleButton.setTextColor(Color.parseColor("#E6EDF3"))
             when (padMode) {
                 2 -> {
                     quickBarScroll.visibility = View.VISIBLE
@@ -1105,10 +1143,49 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
     }
 
+    private fun onImeVisibilityChanged(imeOpen: Boolean) {
+        if (imeOpen) {
+            kbOpeningGraceUntilMs = 0L
+            if (!softKeyboardVisible) {
+                softKeyboardVisible = true
+                applyPadVisibility()
+            }
+        } else {
+            if (SystemClock.uptimeMillis() < kbOpeningGraceUntilMs) {
+                return
+            }
+            if (softKeyboardVisible) {
+                softKeyboardVisible = false
+                applyPadVisibility()
+            }
+        }
+    }
+
+    private fun hideSoftKeyboard() {
+        softKeyboardVisible = false
+        kbOpeningGraceUntilMs = 0L
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        if (::terminalView.isInitialized) {
+            imm.hideSoftInputFromWindow(terminalView.windowToken, 0)
+        }
+        applyPadVisibility()
+    }
+
     private fun toggleSoftKeyboard() {
+        if (softKeyboardVisible) {
+            hideSoftKeyboard()
+            return
+        }
+        numpadMode = false
+        softKeyboardVisible = true
+        kbOpeningGraceUntilMs = SystemClock.uptimeMillis() + 650L
+        applyPadVisibility()
         terminalView.requestFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+        terminalView.post {
+            terminalView.requestFocus()
+            imm.showSoftInput(terminalView, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     private fun extractAssetsAndStart(newGame: Boolean) {
@@ -1840,6 +1917,11 @@ class MainActivity : Activity(), NativeBridge.Callback {
             setStealthScreenOff(false)
             return
         }
+        // ソフトキーボード表示中はキーボードを閉じてテンキー・パッドを復帰させる
+        if (softKeyboardVisible) {
+            hideSoftKeyboard()
+            return
+        }
         // 戻るキーはローグライクで頻用する ESC に割り当てる
         if (NativeBridge.nativeGetState() == NativeBridge.STATE_RUNNING) {
             NativeBridge.nativePushKey(NativeBridge.KEY_ESC)
@@ -1877,6 +1959,9 @@ class MainActivity : Activity(), NativeBridge.Callback {
 
     override fun onPause() {
         stopKeyRepeat()
+        if (softKeyboardVisible) {
+            hideSoftKeyboard()
+        }
         if (stealthScreenOff) {
             setStealthScreenOff(false)
         }
