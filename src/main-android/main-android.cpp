@@ -184,6 +184,9 @@ struct AndroidFrontendState {
     GAME_TURN auto_patrol_epoch = -1;
     int auto_patrol_sweeps = 0;
     bool auto_started_in_active_quest = false;
+    std::deque<int> auto_explore_recent_pos;
+    PRICE auto_explore_last_au = -1;
+    int auto_explore_last_weight = -1;
 
     pthread_t game_thread{};
     bool game_thread_started = false;
@@ -391,6 +394,9 @@ void reset_auto_combat_runtime_state()
     g_state.auto_patrol_epoch = -1;
     g_state.auto_patrol_sweeps = 0;
     g_state.auto_started_in_active_quest = false;
+    g_state.auto_explore_recent_pos.clear();
+    g_state.auto_explore_last_au = -1;
+    g_state.auto_explore_last_weight = -1;
 }
 
 void stop_auto_combat(std::string_view reason, bool on_game_thread)
@@ -738,6 +744,7 @@ bool has_discovered_down_stairs(const FloorType &floor)
 
 bool try_open_or_bash_door(const FloorType &floor, int door_key, char dir, std::string &out_keys)
 {
+    g_state.auto_explore_recent_pos.clear();
     const int tries = ++g_state.auto_door_tries[door_key];
     if (tries > 14) {
         g_state.auto_skipped_doors.insert(door_key);
@@ -834,6 +841,9 @@ AutoExploreResult find_auto_explore_step(const FloorType &floor, const Pos2D &p_
             if (!(ngrid.info & CAVE_KNOWN)) {
                 if (!is_origin) {
                     return { AutoExploreResult::Kind::MOVE, root_dir, 0 };
+                }
+                if (p_ptr->cur_lite <= 0) {
+                    return { AutoExploreResult::Kind::DARK_BLOCKED, '\0', 0 };
                 }
                 has_dark_adjacent = true;
                 continue;
@@ -1069,6 +1079,9 @@ void sync_auto_floor_state(const FloorType &floor)
     g_state.auto_patrol_epoch = -1;
     g_state.auto_patrol_sweeps = 0;
     g_state.auto_started_in_active_quest = false;
+    g_state.auto_explore_recent_pos.clear();
+    g_state.auto_explore_last_au = -1;
+    g_state.auto_explore_last_weight = -1;
 }
 
 bool is_combat_quest_active_on_floor(const FloorType &floor)
@@ -1740,8 +1753,43 @@ std::string step_auto_explore(const FloorType &floor, const Pos2D &p_pos, GAME_T
         stop_auto_combat("幻覚状態のため自動探索を停止しました", true);
         return {};
     }
+    if (p_ptr->cur_lite <= 0) {
+        stop_auto_combat("明かりが切れたため自動探索を停止しました（光源・燃料を確認）", true);
+        return {};
+    }
 
     sync_auto_floor_state(floor);
+
+    // 同じ場所の往復（暗闇・忘却ダンジョン・到達不可ループ等）を検知したら安全停止
+    int cur_pack_items = 0;
+    for (const auto slot : INVEN_PACK_SLOTS) {
+        const auto &item = p_ptr->inventory[slot];
+        if (item && item->is_valid()) {
+            cur_pack_items += item->number;
+        }
+    }
+    if (p_ptr->au != g_state.auto_explore_last_au || cur_pack_items != g_state.auto_explore_last_weight) {
+        g_state.auto_explore_last_au = p_ptr->au;
+        g_state.auto_explore_last_weight = cur_pack_items;
+        g_state.auto_explore_recent_pos.clear();
+    }
+    const int cur_pos_key = p_pos.y * 512 + p_pos.x;
+    if (g_state.auto_explore_recent_pos.empty() || g_state.auto_explore_recent_pos.back() != cur_pos_key) {
+        g_state.auto_explore_recent_pos.push_back(cur_pos_key);
+        if (g_state.auto_explore_recent_pos.size() > 16) {
+            g_state.auto_explore_recent_pos.pop_front();
+        }
+        int visits = 0;
+        for (const int k : g_state.auto_explore_recent_pos) {
+            if (k == cur_pos_key) {
+                ++visits;
+            }
+        }
+        if (visits >= 4) {
+            stop_auto_combat("同じ場所を往復しているため自動探索を停止しました", true);
+            return {};
+        }
+    }
 
     const bool is_special_floor = floor.is_special();
     const bool has_active_quest = is_combat_quest_active_on_floor(floor);
@@ -2367,9 +2415,10 @@ std::string step_auto_combat()
         return {};
     }
 
-    // 敵との戦闘が発生したらクエスト巡回カウントをリセットし、残りの敵探索を継続できるようにする
+    // 敵との戦闘が発生したらクエスト巡回カウントと往復履歴をリセット
     g_state.auto_patrol_sweeps = 0;
     g_state.auto_patrol_epoch = -1;
+    g_state.auto_explore_recent_pos.clear();
 
     const auto style = static_cast<hengband_android::AutoCombatStyle>(g_state.auto_combat_style.load());
     const bool is_afraid = p_ptr->effects()->fear().is_active();
