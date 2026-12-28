@@ -175,17 +175,28 @@ class MainActivity : Activity(), NativeBridge.Callback {
     }
 
     private fun buildTopBar(): View {
-        val bar = LinearLayout(this).apply {
+        val outer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#161B22"))
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+        }
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), 0)
         }
 
         val title = TextView(this).apply {
             text = "変愚蛮怒"
             setTextColor(Color.parseColor("#F0C674"))
-            textSize = 13.5f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(2), 0, dp(4), 0)
         }
@@ -209,9 +220,6 @@ class MainActivity : Activity(), NativeBridge.Callback {
         }
         bar.addView(autoToolbarButton)
 
-        val spacer = View(this)
-        bar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
-
         bar.addView(makeToolbarButton("A-") { terminalView.adjustZoom(-0.12f) })
         bar.addView(makeToolbarButton("A+") { terminalView.adjustZoom(0.12f) })
 
@@ -229,9 +237,21 @@ class MainActivity : Activity(), NativeBridge.Callback {
         bar.addView(padToggleButton)
 
         bar.addView(makeToolbarButton("KB") { toggleSoftKeyboard() })
-        bar.addView(makeToolbarButton("Menu") { showOptionsMenu() })
 
-        return bar
+        scroll.addView(bar)
+        outer.addView(
+            scroll,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        )
+
+        // Menu ボタンは右端に常時固定表示（狭い画面でも切れない）
+        val menuBtn = makeToolbarButton("Menu") { showOptionsMenu() }.apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FFD580"))
+        }
+        outer.addView(menuBtn)
+
+        return outer
     }
 
     private fun buildQuickKeyBar(): HorizontalScrollView {
