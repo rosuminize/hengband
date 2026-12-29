@@ -79,6 +79,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
     private var autoLootEnabled = true
     private var autoDestroyGoodEquip = true
     private var autoMultiplierMode = NativeBridge.AUTO_MULTIPLIER_BURST_OR_STOP
+    private var autoSpeedMode = NativeBridge.AUTO_SPEED_OFF
     private var autoCombatStyle = NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE
     private var autoCombatHpPct = 60
     private var autoCombatSpeedMode = 1 // 0 = slow (180ms), 1 = normal (95ms), 2 = fast (45ms)
@@ -154,6 +155,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         autoLootEnabled = prefs.getBoolean("auto_loot", true)
         autoDestroyGoodEquip = prefs.getBoolean("auto_destroy_good_equip", true)
         autoMultiplierMode = prefs.getInt("auto_multiplier_mode", NativeBridge.AUTO_MULTIPLIER_BURST_OR_STOP).coerceIn(0, 2)
+        autoSpeedMode = prefs.getInt("auto_speed_mode", NativeBridge.AUTO_SPEED_OFF).coerceIn(0, 4)
         autoCombatStyle = prefs.getInt("auto_style", NativeBridge.AUTO_STYLE_SHOOT_OR_MELEE).coerceIn(0, 2)
         autoCombatHpPct = prefs.getInt("auto_hp_pct", 60).coerceIn(10, 95)
         autoCombatSpeedMode = prefs.getInt("auto_speed", 1).coerceIn(0, 2)
@@ -892,6 +894,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
         )
         NativeBridge.nativeSetAutoMultiplierMode(autoMultiplierMode)
         NativeBridge.nativeSetAutoLootEnabled(autoLootEnabled)
+        NativeBridge.nativeSetAutoSpeedMode(autoSpeedMode)
     }
 
     private fun toggleAutoCombat() {
@@ -1533,6 +1536,13 @@ class MainActivity : Activity(), NativeBridge.Callback {
             NativeBridge.AUTO_MULTIPLIER_IGNORE_DISTANT -> "スルー（隣接のみ迎撃）"
             else -> "最優先で速攻＋3体以上で停止"
         }
+        val speedItemLabel = when (autoSpeedMode) {
+            NativeBridge.AUTO_SPEED_STAFF_THEN_POTION -> "スピードの杖優先 → 薬"
+            NativeBridge.AUTO_SPEED_POTION_THEN_STAFF -> "スピードの薬優先 → 杖"
+            NativeBridge.AUTO_SPEED_POTION_ONLY -> "スピードの薬のみ"
+            NativeBridge.AUTO_SPEED_STAFF_ONLY -> "スピードの杖のみ"
+            else -> "OFF（使わない）"
+        }
         val speedLabel = when (autoCombatSpeedMode) {
             0 -> "ゆっくり (180ms)"
             2 -> "速い (45ms)"
@@ -1545,6 +1555,7 @@ class MainActivity : Activity(), NativeBridge.Callback {
             "動作モード: $modeLabel",
             "アイテム・お金を積極的に拾う: $lootLabel",
             "戦闘スタイル: $styleLabel",
+            "戦闘開始時の自動加速: $speedItemLabel",
             "増殖モンスター対策: $multLabel",
             "HP 停止ライン: ${autoCombatHpPct}% 以下で自動停止",
             "オート速度: $speedLabel",
@@ -1559,14 +1570,43 @@ class MainActivity : Activity(), NativeBridge.Callback {
                     0 -> showAutoModeTypeDialog()
                     1 -> showAutoLootDialog()
                     2 -> showAutoCombatStyleDialog()
-                    3 -> showAutoMultiplierModeDialog()
-                    4 -> showAutoCombatHpDialog()
-                    5 -> showAutoCombatSpeedDialog()
-                    6 -> showAutoDestroyGoodEquipDialog()
-                    7 -> showAutoCombatMacroDialog()
+                    3 -> showAutoSpeedModeDialog()
+                    4 -> showAutoMultiplierModeDialog()
+                    5 -> showAutoCombatHpDialog()
+                    6 -> showAutoCombatSpeedDialog()
+                    7 -> showAutoDestroyGoodEquipDialog()
+                    8 -> showAutoCombatMacroDialog()
                 }
             }
             .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    private fun showAutoSpeedModeDialog() {
+        val choices = arrayOf(
+            "OFF（使わない・初期設定）",
+            "スピードの杖優先 → なければ薬（おすすめ）",
+            "スピードの薬優先 → なければ杖",
+            "スピードの薬のみ自動使用",
+            "スピードの杖のみ自動使用"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("戦闘開始時の自動加速")
+            .setSingleChoiceItems(choices, autoSpeedMode) { dialog, which ->
+                autoSpeedMode = which.coerceIn(0, 4)
+                prefs.edit().putInt("auto_speed_mode", autoSpeedMode).apply()
+                NativeBridge.nativeSetAutoSpeedMode(autoSpeedMode)
+                val toastText = when (autoSpeedMode) {
+                    NativeBridge.AUTO_SPEED_STAFF_THEN_POTION -> "戦闘開始時の自動加速: スピードの杖優先 → 薬"
+                    NativeBridge.AUTO_SPEED_POTION_THEN_STAFF -> "戦闘開始時の自動加速: スピードの薬優先 → 杖"
+                    NativeBridge.AUTO_SPEED_POTION_ONLY -> "戦闘開始時の自動加速: スピードの薬のみ"
+                    NativeBridge.AUTO_SPEED_STAFF_ONLY -> "戦闘開始時の自動加速: スピードの杖のみ"
+                    else -> "戦闘開始時の自動加速: OFF"
+                }
+                showAutoToast(toastText)
+                dialog.dismiss()
+            }
+            .setNegativeButton("戻る") { _, _ -> showAutoCombatSettingsDialog() }
             .show()
     }
 
@@ -1758,11 +1798,12 @@ class MainActivity : Activity(), NativeBridge.Callback {
             ・クイックバーの「🏠 徒歩帰還」（または Menu → 徒歩で地上へ帰還）を押すと、持ち物が満杯のままでもアイテム回収を省いて上り階段を探して自動で登り続け、地上まで一気に徒歩帰還します（HP低下・衰弱・確認画面では安全停止）。
             ・敵を倒すと自動で探索を再開し、その階の探索が終わると自動停止します（ワーグ殲滅・ランダムクエスト等の討伐クエスト階では、クエスト達成対象を最優先で追跡・扉開放・罠解除・隠し扉探索・瓦礫掘削しながら積極的に討伐します）。
             ・増殖する敵（シラミ・スライム・カビ等）は標準で最優先で速攻処理し、3体以上になったらジリ貧になる前に自動停止します（設定から発見即停止／スルーにも変更可）。
+            ・「Menu → オート設定 → 戦闘開始時の自動加速」を ON にすると、敵との戦闘開始時に未加速なら所持している「スピードの杖」や「スピードの薬」を自動使用します（!q / !u / !* の銘入り品は保護）。
             ・以下の条件で自動的に安全停止します:
               1. HPが設定ライン（初期値 60%）以下になった時
               2. 空腹・持ち物満杯・盲目／混乱／幻覚・明かり切れの時
               3. 増殖モンスターが3体以上に増えた時・確認プロンプトが出た時・手動操作時
-            ・「AUTO」ボタンを長押し、または「Menu → オート設定」から動作モード・戦闘スタイル・増殖対策・HPライン・速度を変更できます。
+            ・「AUTO」ボタンを長押し、または「Menu → オート設定」から動作モード・戦闘スタイル・自動加速・増殖対策・HPライン・速度を変更できます。
 
             【自動破壊（初期設定 ON）】
             ・無価値な死体・骨・がらくた等（簡易自動破壊）と、鑑定／簡易鑑定済みの「上質以下（上質・並・壊れ・呪い）」の武器・防具を自動で破壊します。

@@ -27,6 +27,12 @@ object NativeBridge {
     const val AUTO_MULTIPLIER_IGNORE_DISTANT: Int = 1
     const val AUTO_MULTIPLIER_BURST_OR_STOP: Int = 2
 
+    const val AUTO_SPEED_OFF: Int = 0
+    const val AUTO_SPEED_STAFF_THEN_POTION: Int = 1
+    const val AUTO_SPEED_POTION_THEN_STAFF: Int = 2
+    const val AUTO_SPEED_POTION_ONLY: Int = 3
+    const val AUTO_SPEED_STAFF_ONLY: Int = 4
+
     init {
         System.loadLibrary("hengband_android")
     }
@@ -89,6 +95,9 @@ object NativeBridge {
 
     @JvmStatic
     external fun nativeSetAutoLootEnabled(enabled: Boolean)
+
+    @JvmStatic
+    external fun nativeSetAutoSpeedMode(mode: Int)
 
     @JvmStatic
     external fun nativeGetState(): Int

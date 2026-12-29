@@ -40,6 +40,14 @@ enum class AutoTask : int {
     RETURN_TO_SURFACE = 3,
 };
 
+enum class AutoSpeedMode : int {
+    OFF = 0,
+    STAFF_THEN_POTION = 1,
+    POTION_THEN_STAFF = 2,
+    POTION_ONLY = 3,
+    STAFF_ONLY = 4,
+};
+
 bool is_android_auto_destroy_good_equip_enabled();
 bool consume_android_auto_destroy_sweep_request(bool in_dungeon);
 

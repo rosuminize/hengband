@@ -27,6 +27,8 @@
 #include "player/player-status-flags.h"
 #include "player/process-name.h"
 #include "sv-definition/sv-bow-types.h"
+#include "sv-definition/sv-potion-types.h"
+#include "sv-definition/sv-staff-types.h"
 #include "system/angband.h"
 #include "system/dungeon/dungeon-definition.h"
 #include "system/dungeon/quest-definition.h"
@@ -95,6 +97,7 @@ enum class PendingAutoAction : int {
     FIRE_AMMO = 1,
     AIM_TARGET = 2,
     OPEN_DOOR_DIR = 3,
+    USE_ITEM = 4,
 };
 
 struct AndroidQuitException : public std::exception {
@@ -153,6 +156,7 @@ struct AndroidFrontendState {
     std::atomic<bool> auto_destroy_good_equip{ true };
     std::atomic<int> auto_destroy_sweep_mode{ 1 }; // 0=none, 1=sweep in dungeon, 2=sweep immediately
     std::atomic<int> auto_multiplier_mode{ static_cast<int>(hengband_android::AutoMultiplierMode::BURST_OR_STOP) };
+    std::atomic<int> auto_speed_mode{ static_cast<int>(hengband_android::AutoSpeedMode::OFF) };
     std::atomic<int> auto_task{ static_cast<int>(hengband_android::AutoTask::NORMAL) };
     std::atomic<int> auto_combat_style{ static_cast<int>(hengband_android::AutoCombatStyle::SHOOT_OR_MELEE) };
     std::atomic<int> auto_combat_hp_pct{ 60 };
@@ -164,6 +168,9 @@ struct AndroidFrontendState {
     PendingAutoAction pending_auto_action = PendingAutoAction::NONE;
     char pending_ammo_label = '\0';
     char pending_open_dir = '\0';
+    char pending_item_label = '\0';
+    int auto_speed_staff_tries = 0;
+    int auto_speed_potion_tries = 0;
     GAME_TURN last_auto_turn = -1;
     int auto_stall_count = 0;
     int auto_macro_stall_count = 0;
@@ -376,6 +383,9 @@ void reset_auto_combat_runtime_state()
     g_state.pending_auto_action = PendingAutoAction::NONE;
     g_state.pending_ammo_label = '\0';
     g_state.pending_open_dir = '\0';
+    g_state.pending_item_label = '\0';
+    g_state.auto_speed_staff_tries = 0;
+    g_state.auto_speed_potion_tries = 0;
     g_state.last_auto_turn = -1;
     g_state.auto_stall_count = 0;
     g_state.auto_macro_stall_count = 0;
@@ -516,6 +526,129 @@ bool find_auto_shoot_setup(char &out_ammo_label, int &out_bow_range)
     }
 
     return false;
+}
+
+bool find_auto_speed_potion_label(char &out_label)
+{
+    if (p_ptr == nullptr) {
+        return false;
+    }
+
+    for (const auto slot : INVEN_PACK_SLOTS) {
+        const auto &item = p_ptr->inventory[slot];
+        if (!item || !item->is_valid() || !item->is_aware()) {
+            continue;
+        }
+        if (item->bi_key.tval() != ItemKindType::POTION || item->bi_key.sval() != SV_POTION_SPEED) {
+            continue;
+        }
+        if (item->inscription
+            && (item->inscription->find("!q") != std::string::npos
+                || item->inscription->find("!*") != std::string::npos)) {
+            continue;
+        }
+        out_label = index_to_label(slot);
+        return true;
+    }
+
+    return false;
+}
+
+bool find_auto_speed_staff_label(char &out_label)
+{
+    if (p_ptr == nullptr) {
+        return false;
+    }
+
+    char fallback_label = '\0';
+    for (const auto slot : INVEN_PACK_SLOTS) {
+        const auto &item = p_ptr->inventory[slot];
+        if (!item || !item->is_valid() || !item->is_aware()) {
+            continue;
+        }
+        if (item->bi_key.tval() != ItemKindType::STAFF || item->bi_key.sval() != SV_STAFF_SPEED) {
+            continue;
+        }
+        if (item->inscription
+            && (item->inscription->find("!u") != std::string::npos
+                || item->inscription->find("!Z") != std::string::npos
+                || item->inscription->find("!*") != std::string::npos)) {
+            continue;
+        }
+        if (item->is_known()) {
+            if (item->pval > 0) {
+                out_label = index_to_label(slot);
+                return true;
+            }
+            continue;
+        }
+        if (item->has_not_identification_flag(IdentificationFlag::EMPTY) && fallback_label == '\0') {
+            fallback_label = index_to_label(slot);
+        }
+    }
+
+    if (fallback_label != '\0') {
+        out_label = fallback_label;
+        return true;
+    }
+
+    return false;
+}
+
+bool try_auto_use_speed_item(const FloorType &floor, std::string &out_keys)
+{
+    const auto mode = static_cast<hengband_android::AutoSpeedMode>(g_state.auto_speed_mode.load());
+    if (mode == hengband_android::AutoSpeedMode::OFF || p_ptr == nullptr || floor.inside_arena) {
+        return false;
+    }
+
+    if (p_ptr->effects()->acceleration().is_active()) {
+        return false;
+    }
+
+    const auto try_staff = [&]() -> bool {
+        if (g_state.auto_speed_staff_tries >= 2) {
+            return false;
+        }
+        char label = '\0';
+        if (!find_auto_speed_staff_label(label)) {
+            return false;
+        }
+        ++g_state.auto_speed_staff_tries;
+        g_state.pending_auto_action = PendingAutoAction::USE_ITEM;
+        g_state.pending_item_label = label;
+        out_keys = rogue_like_commands ? "Z" : "u";
+        return true;
+    };
+
+    const auto try_potion = [&]() -> bool {
+        if (g_state.auto_speed_potion_tries >= 1) {
+            return false;
+        }
+        char label = '\0';
+        if (!find_auto_speed_potion_label(label)) {
+            return false;
+        }
+        ++g_state.auto_speed_potion_tries;
+        g_state.pending_auto_action = PendingAutoAction::USE_ITEM;
+        g_state.pending_item_label = label;
+        out_keys = "q";
+        return true;
+    };
+
+    switch (mode) {
+    case hengband_android::AutoSpeedMode::STAFF_THEN_POTION:
+        return try_staff() || try_potion();
+    case hengband_android::AutoSpeedMode::POTION_THEN_STAFF:
+        return try_potion() || try_staff();
+    case hengband_android::AutoSpeedMode::POTION_ONLY:
+        return try_potion();
+    case hengband_android::AutoSpeedMode::STAFF_ONLY:
+        return try_staff();
+    case hengband_android::AutoSpeedMode::OFF:
+    default:
+        return false;
+    }
 }
 
 bool is_multiplier_monster(const MonsterEntity &m)
@@ -2485,6 +2618,19 @@ std::string step_auto_combat()
         return {};
     }
 
+    // 2b. 加速アイテム（スピードの薬・杖）の選択ステップ
+    if (ctx->kind == InputKind::ITEM && g_state.pending_auto_action == PendingAutoAction::USE_ITEM) {
+        const auto *item_details = std::get_if<ItemInputDetails>(&ctx->details);
+        if (item_details != nullptr && item_details->area == ItemSelectionArea::INVENTORY && g_state.pending_item_label != '\0') {
+            const char label = g_state.pending_item_label;
+            g_state.pending_item_label = '\0';
+            g_state.pending_auto_action = PendingAutoAction::NONE;
+            return std::string(1, label);
+        }
+        stop_auto_combat("加速アイテムの選択画面を処理できないためオートを停止しました", true);
+        return {};
+    }
+
     // 3. 射撃コマンドのターゲット方向入力ステップ
     if (ctx->kind == InputKind::DIRECTION && g_state.pending_auto_action == PendingAutoAction::AIM_TARGET) {
         g_state.pending_auto_action = PendingAutoAction::NONE;
@@ -2517,6 +2663,7 @@ std::string step_auto_combat()
     g_state.pending_auto_action = PendingAutoAction::NONE;
     g_state.pending_ammo_label = '\0';
     g_state.pending_open_dir = '\0';
+    g_state.pending_item_label = '\0';
 
     if (const auto *cmd_details = std::get_if<CommandInputDetails>(&ctx->details)) {
         if (cmd_details->shopping || cmd_details->item_list.has_value()) {
@@ -2679,6 +2826,8 @@ std::string step_auto_combat()
     }
 
     if (enemies.empty()) {
+        g_state.auto_speed_staff_tries = 0;
+        g_state.auto_speed_potion_tries = 0;
         if (is_return_task) {
             return step_auto_return_to_surface(floor, p_pos);
         }
@@ -2706,6 +2855,10 @@ std::string step_auto_combat()
     g_state.auto_patrol_sweeps = 0;
     g_state.auto_patrol_epoch = -1;
     g_state.auto_explore_recent_pos.clear();
+    if (p_ptr->effects()->acceleration().is_active()) {
+        g_state.auto_speed_staff_tries = 0;
+        g_state.auto_speed_potion_tries = 0;
+    }
 
     const auto style = static_cast<hengband_android::AutoCombatStyle>(g_state.auto_combat_style.load());
     const bool is_afraid = p_ptr->effects()->fear().is_active();
@@ -2729,6 +2882,10 @@ std::string step_auto_combat()
     }
 
     if (best_adj != nullptr && !is_afraid) {
+        std::string speed_keys;
+        if (try_auto_use_speed_item(floor, speed_keys)) {
+            return speed_keys;
+        }
         return std::string(1, delta_to_dir_char(best_adj->dy, best_adj->dx));
     }
 
@@ -2754,6 +2911,10 @@ std::string step_auto_combat()
                 }
             }
             if (best_shot != nullptr) {
+                std::string speed_keys;
+                if (try_auto_use_speed_item(floor, speed_keys)) {
+                    return speed_keys;
+                }
                 Target::set_last_target(Target::create_monster_target(p_ptr, best_shot->m_idx));
                 g_state.pending_auto_action = PendingAutoAction::FIRE_AMMO;
                 g_state.pending_ammo_label = ammo_label;
@@ -2786,6 +2947,10 @@ std::string step_auto_combat()
             if (best_proj != nullptr) {
                 const auto expanded = expand_macro_sequence(raw_macro);
                 if (!expanded.empty()) {
+                    std::string speed_keys;
+                    if (try_auto_use_speed_item(floor, speed_keys)) {
+                        return speed_keys;
+                    }
                     Target::set_last_target(Target::create_monster_target(p_ptr, best_proj->m_idx));
                     ++g_state.auto_macro_stall_count;
                     return expanded;
@@ -2821,6 +2986,10 @@ std::string step_auto_combat()
         }
     }
     if (approach_dir != '\0') {
+        std::string speed_keys;
+        if (try_auto_use_speed_item(floor, speed_keys)) {
+            return speed_keys;
+        }
         return std::string(1, approach_dir);
     }
 
@@ -3522,6 +3691,12 @@ JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoLootE
     JNIEnv * /*env*/, jclass /*clazz*/, jboolean jEnabled)
 {
     g_state.auto_loot_enabled.store(jEnabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_org_hengband_android_NativeBridge_nativeSetAutoSpeedMode(
+    JNIEnv * /*env*/, jclass /*clazz*/, jint mode)
+{
+    g_state.auto_speed_mode.store(std::clamp(static_cast<int>(mode), 0, 4));
 }
 
 JNIEXPORT jint JNICALL Java_org_hengband_android_NativeBridge_nativeGetState(
