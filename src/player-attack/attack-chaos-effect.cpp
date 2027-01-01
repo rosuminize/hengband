@@ -23,6 +23,7 @@
 #include "spell-realm/spells-hex.h"
 #include "system/deferred-update-requests.h"
 #include "system/floor/floor-info.h"
+#include "system/grid-type-definition.h"
 #include "system/item/item-entity.h"
 #include "system/monrace/monrace-definition.h"
 #include "system/monrace/monrace-record.h"
@@ -239,7 +240,16 @@ static void attack_polymorph(PlayerType *player_ptr, player_attack_type *pa_ptr,
         msg_print(_("{}には効果がなかった。", "{} is unaffected."), str_upcase_first(pa_ptr->m_name));
     }
 
-    pa_ptr->m_ptr = &player_ptr->current_floor_ptr->m_list[pa_ptr->m_idx];
+    auto &floor = *player_ptr->current_floor_ptr;
+    pa_ptr->m_idx = pa_ptr->g_ptr->m_idx;
+    pa_ptr->m_ptr = &floor.m_list[pa_ptr->m_idx];
+    pa_ptr->r_idx = pa_ptr->m_ptr->r_idx;
+    pa_ptr->monrace = pa_ptr->m_ptr->get_monrace_shared();
+    if (!pa_ptr->m_ptr->is_valid()) {
+        *(pa_ptr->mdeath) = true;
+        return;
+    }
+
     angband_strcpy(pa_ptr->m_name, monster_desc(player_ptr, *pa_ptr->m_ptr, 0), sizeof(pa_ptr->m_name));
 }
 
@@ -303,12 +313,12 @@ void change_monster_stat(PlayerType *player_ptr, player_attack_type *pa_ptr, con
         attack_teleport_away(player_ptr, pa_ptr, num);
     }
 
-    if (pa_ptr->chaos_effect == CE_POLYMORPH && (randint1(90) > pa_ptr->m_ptr->get_monrace().level)) {
+    if (pa_ptr->m_ptr->is_valid() && pa_ptr->chaos_effect == CE_POLYMORPH && (randint1(90) > pa_ptr->m_ptr->get_monrace().level)) {
         attack_polymorph(player_ptr, pa_ptr, y, x);
     }
 
     const auto &item = *player_ptr->inventory[enum2i(INVEN_MAIN_HAND) + pa_ptr->hand];
-    if (item.is_specific_artifact(FixedArtifactId::G_HAMMER)) {
+    if (pa_ptr->m_ptr->is_valid() && item.is_specific_artifact(FixedArtifactId::G_HAMMER)) {
         attack_golden_hammer(player_ptr, pa_ptr);
     }
 }

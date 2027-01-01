@@ -551,7 +551,7 @@ void exe_player_attack_to_monster(PlayerType *player_ptr, POSITION y, POSITION x
 
     /* Attack once for each legal blow */
     int num = 0;
-    while ((num++ < pa_ptr->num_blow) && !player_ptr->is_dead) {
+    while ((num++ < pa_ptr->num_blow) && !player_ptr->is_dead && !(*mdeath) && pa_ptr->m_ptr->is_valid()) {
         if (!process_attack_hit(player_ptr, pa_ptr, chance)) {
             continue;
         }

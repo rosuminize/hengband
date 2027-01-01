@@ -7,12 +7,14 @@
 #include "core/disturbance.h"
 #include "melee/melee-util.h"
 #include "monster-attack/monster-attack-table.h"
+#include "monster/monster-describer.h"
 #include "monster/monster-info.h"
 #include "spell-kind/earthquake.h"
 #include "spell-kind/spells-polymorph.h"
 #include "spell-kind/spells-teleport.h"
 #include "system/dungeon/quest-definition.h"
 #include "system/floor/floor-info.h"
+#include "system/grid-type-definition.h"
 #include "system/monrace/monrace-definition.h"
 #include "system/monrace/monrace-record.h"
 #include "system/monster-entity.h"
@@ -285,8 +287,18 @@ void decide_monster_attack_effect(PlayerType *player_ptr, mam_type *mam_ptr)
                     teleport_away(player_ptr, mam_ptr->t_idx, 50, TELEPORT_PASSIVE);
                 }
             } else {
-                if (polymorph_monster(player_ptr, mam_ptr->t_ptr->fy, mam_ptr->t_ptr->fx)) {
+                const auto ty = mam_ptr->t_ptr->fy;
+                const auto tx = mam_ptr->t_ptr->fx;
+                if (polymorph_monster(player_ptr, ty, tx)) {
                     msg_print(_("{}は変化した！", "{} changes!"), str_upcase_first(mam_ptr->t_name));
+                }
+                auto &floor = *player_ptr->current_floor_ptr;
+                mam_ptr->t_idx = floor.grid_array[ty][tx].m_idx;
+                mam_ptr->t_ptr = &floor.m_list[mam_ptr->t_idx];
+                if (mam_ptr->t_ptr->is_valid()) {
+                    angband_strcpy(mam_ptr->t_name, monster_desc(player_ptr, *mam_ptr->t_ptr, 0), sizeof(mam_ptr->t_name));
+                } else {
+                    mam_ptr->pt = AttributeType::NONE;
                 }
             }
         }

@@ -79,9 +79,13 @@ static void aura_by_melee(PlayerType *player_ptr, mam_type *mam_ptr, MonsterAura
     fmt::format_string<std::string> message, AttributeType attribute)
 {
     const auto &monster = *mam_ptr->m_ptr;
+    if (!monster.is_valid() || !mam_ptr->t_ptr->is_valid()) {
+        return;
+    }
+
     auto &monrace = monster.get_monrace();
     auto &monrace_target = mam_ptr->t_ptr->get_monrace();
-    if (monrace_target.aura_flags.has_not(aura) || !monster.is_valid()) {
+    if (monrace_target.aura_flags.has_not(aura)) {
         return;
     }
 

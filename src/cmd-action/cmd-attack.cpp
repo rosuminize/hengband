@@ -279,22 +279,26 @@ tl::optional<bool> try_cmd_attack(PlayerType *player_ptr, POSITION y, POSITION x
     if (can_attack_with_main_hand(player_ptr)) {
         exe_player_attack_to_monster(player_ptr, y, x, &fear, &mdeath, 0, mode);
     }
-    if (can_attack_with_sub_hand(player_ptr) && !mdeath) {
+    if (can_attack_with_sub_hand(player_ptr) && !mdeath && grid.has_monster()) {
         exe_player_attack_to_monster(player_ptr, y, x, &fear, &mdeath, 1, mode);
     }
 
     // 影踏みは当たれば必ず会心の攻撃なので、会心にならない自然攻撃は加えない
-    if (!mdeath && (mode != DANCER_SHADOW_STEP)) {
+    if (!mdeath && grid.has_monster() && (mode != DANCER_SHADOW_STEP)) {
         for (auto m : MUTATION_ATTACK_METHODS) {
-            if (player_ptr->muta.has(m) && !mdeath) {
+            if (player_ptr->muta.has(m) && !mdeath && grid.has_monster()) {
                 natural_attack(player_ptr, grid.m_idx, m, &fear, &mdeath);
             }
         }
     }
 
-    if (fear && monster.ml && !mdeath) {
-        sound(SoundKind::FLEE);
-        msg_print(_("{}は恐怖して逃げ出した！", "{} flees in terror!"), str_upcase_first(m_name));
+    if (fear && !mdeath && grid.has_monster()) {
+        const auto &current_monster = floor.m_list[grid.m_idx];
+        if (current_monster.ml) {
+            const auto current_name = monster_desc(player_ptr, current_monster, 0);
+            sound(SoundKind::FLEE);
+            msg_print(_("{}は恐怖して逃げ出した！", "{} flees in terror!"), str_upcase_first(current_name));
+        }
     }
 
     if (PlayerClass(player_ptr).samurai_stance_is(SamuraiStanceType::IAI) && ((mode != HISSATSU_IAI) || mdeath)) {
